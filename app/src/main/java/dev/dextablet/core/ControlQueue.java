@@ -20,7 +20,8 @@ public final class ControlQueue {
     private final LinkedList<Event> queue=new LinkedList<>();
     private final Map<Long,byte[]> heldTouches=new LinkedHashMap<>();
     private final Set<Integer> heldKeys=new HashSet<>();
-    private boolean hidActive,closed;
+    private final Map<Integer,Integer> hidSizes=new TreeMap<>();
+    private boolean closed;
     private long merged;
     private volatile long lastWaitNanos;
     private long lastTake;
@@ -45,7 +46,8 @@ public final class ControlQueue {
                 queue.add(new Event(up,e.at));
             }
             for(int key:heldKeys)queue.add(new Event(ScrcpyWire.key(1,key,0,0),e.at));
-            if(hidActive)queue.add(new Event(ScrcpyWire.keyboardReport(new byte[8]),e.at));
+            for(Map.Entry<Integer,Integer> device:hidSizes.entrySet())
+                queue.add(new Event(ScrcpyWire.hidReport(device.getKey(),new byte[device.getValue()]),e.at));
             notifyAll();return false;
         }
         queue.add(e); notifyAll(); return true;
@@ -58,7 +60,8 @@ public final class ControlQueue {
         } else if(data[0]==0&&data.length==14) {
             int key=ByteBuffer.wrap(data).getInt(2);
             if(data[1]==0)heldKeys.add(key);else heldKeys.remove(key);
-        } else if(data[0]==13)hidActive=true;
+        } else if(data[0]==13&&data.length>=5)hidSizes.put(ByteBuffer.wrap(data).getShort(1)&65535,data.length-5);
+        else if(data[0]==14&&data.length==3)hidSizes.remove(ByteBuffer.wrap(data).getShort(1)&65535);
     }
     public synchronized byte[] take() throws InterruptedException {
         while(queue.isEmpty()&&!closed)wait();

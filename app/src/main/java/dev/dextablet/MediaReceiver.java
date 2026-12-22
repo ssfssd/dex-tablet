@@ -31,17 +31,18 @@ public final class MediaReceiver implements Closeable {
         Decoder decoder=null;
         try {
             int codec=ScrcpyWire.codec(stream);
-            if(codec!=ScrcpyWire.H264) throw new IOException("H.264 영상 시작에 실패했습니다");
+            if(codec!=ScrcpyWire.H264&&codec!=ScrcpyWire.H265)throw new IOException("지원하지 않는 영상 형식");
+            String mime=codec==ScrcpyWire.H265?"video/hevc":"video/avc";
             while(!closed) {
                 ScrcpyWire.Frame frame=ScrcpyWire.frame(stream);
                 if(frame.session) {
                     if(decoder!=null) { decoder.close();decoder=null; }
                     stats.resetDecoder();
-                    decoder=new Decoder(surface,frame.width,frame.height);
+                    decoder=new Decoder(surface,frame.width,frame.height,mime);
                     listener.size(frame.width,frame.height); continue;
                 }
                 if(decoder==null) throw new IOException("영상 크기 정보가 없습니다");
-                if(!frame.config)stats.received.incrementAndGet();
+                if(!frame.config)stats.frame(frame.data.length);
                 decoder.queue(frame);
             }
         } catch(Exception e) { if(!closed) listener.failed(e); }
@@ -51,13 +52,13 @@ public final class MediaReceiver implements Closeable {
         final MediaCodec codec;
         final Thread output;
         volatile boolean stopped;
-        Decoder(Surface surface,int width,int height) throws IOException {
-            MediaFormat format=MediaFormat.createVideoFormat("video/avc",width,height);
+        Decoder(Surface surface,int width,int height,String mime) throws IOException {
+            MediaFormat format=MediaFormat.createVideoFormat(mime,width,height);
             format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE,8*1024*1024);
-            codec=decoderName==null?MediaCodec.createDecoderByType("video/avc"):MediaCodec.createByCodecName(decoderName);
+            codec=decoderName==null?MediaCodec.createDecoderByType(mime):MediaCodec.createByCodecName(decoderName);
             try {
                 if(lowLatency&&android.os.Build.VERSION.SDK_INT>=30)try{
-                    if(codec.getCodecInfo().getCapabilitiesForType("video/avc").isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency))
+                    if(codec.getCodecInfo().getCapabilitiesForType(mime).isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency))
                         format.setInteger(MediaFormat.KEY_LOW_LATENCY,1);
                 }catch(RuntimeException ignored){}
                 try{codec.configure(format,surface,null,0);}
@@ -71,7 +72,7 @@ public final class MediaReceiver implements Closeable {
                     boolean delivered;
                     @Override public void onFrameRendered(MediaCodec mc,long pts,long ns) {
                         if(closed||stopped)return;
-                        stats.rendered.incrementAndGet();
+                        stats.presented(ns);
                         if(!delivered) { delivered=true; listener.firstFrame(); }
                     }
                 },new android.os.Handler(android.os.Looper.getMainLooper()));

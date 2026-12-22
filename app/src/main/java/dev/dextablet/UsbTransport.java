@@ -9,6 +9,10 @@ public final class UsbTransport implements Closeable {
     private final UsbInterface adbInterface;
     private final UsbEndpoint input,output;
     private volatile boolean closed;
+    private volatile int fastErrors;
+    private volatile long lastRead=android.os.SystemClock.elapsedRealtime();
+    public long quietMillis(){return android.os.SystemClock.elapsedRealtime()-lastRead;}
+    public boolean readTrouble(){return fastErrors>=5;}
     public static UsbInterface find(UsbDevice device) {
         for(int i=0;i<device.getInterfaceCount();i++) {
             UsbInterface it=device.getInterface(i);
@@ -39,8 +43,16 @@ public final class UsbTransport implements Closeable {
             while(offset==length) {
                 if(closed) return -1;
                 // A negative result can also be an idle timeout. Detach broadcasts close the connection.
+                long started=android.os.SystemClock.elapsedRealtime();
                 length=device.bulkTransfer(input,buffer,buffer.length,1000); offset=0;
-                if(length<=0) { length=0; continue; }
+                if(length<=0) {
+                    if(!closed&&length<0&&android.os.SystemClock.elapsedRealtime()-started<250){
+                        if(++fastErrors>100)throw new IOException("USB 읽기 실패가 반복되어 연결을 다시 설정합니다");
+                        android.os.SystemClock.sleep(80);
+                    }else fastErrors=0;
+                    length=0;continue;
+                }
+                fastErrors=0;lastRead=android.os.SystemClock.elapsedRealtime();
             }
             int n=Math.min(count,length-offset); System.arraycopy(buffer,offset,b,off,n); offset+=n; return n;
         }

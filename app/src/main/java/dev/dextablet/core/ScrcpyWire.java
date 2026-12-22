@@ -6,7 +6,7 @@ import java.nio.charset.StandardCharsets;
 
 /** Wire format pinned to upstream scrcpy v4.1. */
 public final class ScrcpyWire {
-    public static final int H264=0x68323634, RAW=0x00726177;
+    public static final int H264=0x68323634, H265=0x68323635, RAW=0x00726177;
     public static final long CONFIG=1L<<62, KEY=1L<<61;
     private ScrcpyWire() { }
     public static final class Frame {
@@ -46,18 +46,34 @@ public final class ScrcpyWire {
     }
     private static short scrollUnit(float value) { return (short)Math.max(-32768,Math.min(32767,Math.round(value*2048))); }
     public static byte[] createKeyboard(byte[] descriptor) {
-        byte[] name="DeX Tablet Keyboard".getBytes(StandardCharsets.UTF_8);
-        return ByteBuffer.allocate(10+name.length+descriptor.length).put((byte)12).putShort((short)1)
+        return createHid(1,"DeX Tablet Keyboard",descriptor);
+    }
+    public static byte[] createHid(int id,String label,byte[] descriptor){
+        byte[] name=label.getBytes(StandardCharsets.UTF_8);
+        return ByteBuffer.allocate(10+name.length+descriptor.length).put((byte)12).putShort((short)id)
                 .putShort((short)0).putShort((short)0).put((byte)name.length).put(name).putShort((short)descriptor.length).put(descriptor).array();
     }
     public static byte[] keyboardReport(byte[] report) {
-        return ByteBuffer.allocate(5+report.length).put((byte)13).putShort((short)1).putShort((short)report.length).put(report).array();
+        return hidReport(1,report);
+    }
+    public static byte[] hidReport(int id,byte[] report){
+        return ByteBuffer.allocate(5+report.length).put((byte)13).putShort((short)id).putShort((short)report.length).put(report).array();
+    }
+    public static byte[] destroyHid(int id){
+        return ByteBuffer.allocate(3).put((byte)14).putShort((short)id).array();
     }
     public static byte[] resize(int width,int height){
         if(width<240||height<240||width>4096||height>4096)
             throw new IllegalArgumentException("잘못된 가상화면 크기");
         return ByteBuffer.allocate(5).put((byte)21).putShort((short)width).putShort((short)height).array();
     }
+    public static byte[] startApp(String name){
+        if(!StreamOptions.packageName(name))throw new IllegalArgumentException("실행할 앱을 확인하세요");
+        byte[] value=name.getBytes(StandardCharsets.UTF_8);
+        return ByteBuffer.allocate(value.length+2).put((byte)16).put((byte)value.length).put(value).array();
+    }
+    public static byte[] power(boolean on){return new byte[]{10,(byte)(on?1:0)};}
+    public static byte[] refresh(){return new byte[]{17};}
     public static byte[] requestClipboard() { return new byte[]{8,0}; }
     public static String clipboardReply(DataInputStream in) throws IOException {
         int size=in.readInt();

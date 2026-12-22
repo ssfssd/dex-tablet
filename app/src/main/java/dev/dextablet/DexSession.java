@@ -19,12 +19,15 @@ public final class DexSession implements Closeable {
         void stopped(String message);
         void clipboard(String text);
         void resetInput();
+        default void hidUnavailable(){}
+        default void foreground(String packageName){}
+        default void battery(String state){}
     }
     public static final class Config {
         public int width=1920,height=1280,dpi=240;
         public int fps=60,bitRate=8000000;
         public String decoder;
-        public boolean overlay,audio=true,hid=true,lowLatency=true,flex;
+        public boolean overlay,audio=true,hid=true,lowLatency=true,flex,mirror,hevc,controller;
         public int edgeLimit;
     }
     private final Context context;
@@ -34,6 +37,11 @@ public final class DexSession implements Closeable {
     private final Surface surface;
     private final ExecutorService setup=Executors.newSingleThreadExecutor();
     private final ExecutorService commands=Executors.newSingleThreadExecutor();
+    private final ExecutorService monitor=Executors.newSingleThreadExecutor();
+    private final AtomicBoolean inspecting=new AtomicBoolean(),probing=new AtomicBoolean(),hidFailed=new AtomicBoolean();
+    private final StreamHealth health=new StreamHealth();
+    private long nextProbe,nextBattery,nextForeground;
+    private volatile boolean streamStarted,keyboardRequested;
     private final ControlQueue controls=new ControlQueue();
     private final SessionStats stats=new SessionStats();
     private final AtomicBoolean stopping=new AtomicBoolean();
@@ -91,15 +99,15 @@ public final class DexSession implements Closeable {
             new AdbSync(adb).push(asset,serverPath,0700,n->check());
         }
         check();
-        if(config.overlay) createOverlay();
+        if(config.overlay) createOverlay();else if(config.mirror)displayId=0;
         String scid=String.format(Locale.ROOT,"%08x",new SecureRandom().nextInt()&0x7fffffff);
         String options=" scid="+scid+" log_level=info video=true audio="+config.audio+" audio_codec=raw control=true"
-                +" video_codec=h264 video_bit_rate="+config.bitRate+" max_fps="+config.fps+" tunnel_forward=true"
+                +" video_codec="+(config.hevc?"h265":"h264")+" video_bit_rate="+config.bitRate+" max_fps="+config.fps+" tunnel_forward=true"
                 +" send_device_meta=false send_dummy_byte=false clipboard_autosync=false power_on=false"
                 +" cleanup=true vd_destroy_content=false display_ime_policy=local";
-        options+=config.overlay?" display_id="+displayId:" new_display="+config.width+"x"+config.height+"/"+config.dpi;
-        if(config.flex&&!config.overlay)options+=" flex_display=true";
-        listener.status("DeX 화면을 시작하고 있습니다");
+        options+=StreamOptions.screen(config.mirror?2:config.overlay?1:0,displayId,config.width,config.height,config.dpi,config.flex);
+        listener.status(config.mirror?"갤럭시 화면을 미러링합니다":"DeX 화면을 시작하고 있습니다");
+        streamStarted=true;
         server=adb.open("shell:"+baseCommand()+options);
         readServerLog();
         String socket="localabstract:scrcpy_"+scid;
@@ -110,7 +118,7 @@ public final class DexSession implements Closeable {
         if(video==null) throw new IOException("화면 전송 서버 시작 실패: "+(last==null?"응답 없음":last.getMessage()));
         check(); if(config.audio) audio=adb.open(socket); check(); control=adb.open(socket);
         readDeviceMessages();
-        if(!config.overlay) {
+        if(!config.overlay&&!config.mirror) {
             if(!displayCreated.await(12,TimeUnit.SECONDS)||displayId<1) throw new IOException("DeX 가상화면 ID를 확인할 수 없습니다");
             check();
             String mode=adb.shell("wm get-display-windowing-mode -d "+displayId);
@@ -124,7 +132,14 @@ public final class DexSession implements Closeable {
         }
         check();
         control.observeControl(stats);
-        if(config.hid) control.write(ScrcpyWire.createKeyboard(HidKeyboard.DESCRIPTOR));
+        if(config.hid||config.controller){
+            String writable=adb.shell("if [ -w /dev/uhid ]; then echo OK; else echo NO; fi");
+            if("NO".equals(writable))disableHid();
+            else if(config.hid){
+                keyboardRequested=true;
+                control.write(ScrcpyWire.createKeyboard(HidKeyboard.DESCRIPTOR));
+            }
+        }
         Thread sender=new Thread(()->{
             try {
                 byte[] batch;
@@ -186,9 +201,10 @@ public final class DexSession implements Closeable {
                 while((line=reader.readLine())!=null&&!stopping.get()) {
                     synchronized(diagnostics) { if(diagnostics.length()>6000) diagnostics.delete(0,3000); diagnostics.append(line).append('\n'); }
                     int id=DisplayGuard.virtualId(line);
-                    if(id>0) { displayId=id; displayCreated.countDown(); }
-                    if(line.contains("UHID")&&(line.contains("ERROR")||line.contains("Could not")||line.contains("Failed")))
-                        listener.warning("물리 키보드 연결 실패. 종료 후 기본 키보드 모드로 다시 연결하세요");
+                    if(id>0&&!config.mirror&&!config.overlay) { displayId=id; displayCreated.countDown(); }
+                    String lower=line.toLowerCase(Locale.ROOT);
+                    if(lower.contains("uhid")&&(lower.contains("error")||lower.contains("could not")||
+                            lower.contains("failed")||lower.contains("denied")||lower.contains("exception")))disableHid();
                 }
                 if(!stopping.get()) fail(new IOException("휴대폰의 화면 전송 서버가 종료되었습니다"));
             } catch(IOException e) { if(!stopping.get()) fail(e); }
@@ -217,7 +233,84 @@ public final class DexSession implements Closeable {
         boolean changed=videoVisible!=visible;videoVisible=visible;
         if(media!=null)media.setVideoVisible(visible);
         // Re-encode a static desktop after frames were discarded while the document picker was open.
-        if(visible&&changed)send(new byte[]{17});
+        if(changed)health.reset();
+        if(visible&&changed)send(ScrcpyWire.refresh());
+    }
+    private void disableHid(){
+        if(hidFailed.compareAndSet(false,true))listener.hidUnavailable();
+    }
+    public boolean hidFailed(){return hidFailed.get();}
+    public boolean streamStarted(){return streamStarted;}
+    public float[][] samples(){return stats.series();}
+    public void tick(long now,boolean followApp){
+        if(!isReady())return;
+        stats.tick();
+        UsbTransport transport=usb;
+        if(transport==null)return;
+        int action=health.inspect(now,videoVisible?stats.received.get():0,videoVisible?stats.rendered.get():0,
+                stats.stuck(),transport.readTrouble());
+        if(action==StreamHealth.REFRESH){
+            send(ScrcpyWire.refresh());listener.status("영상 표시 지연 · 새 화면 요청 중");
+        }
+        if(action==StreamHealth.DISCONNECT){
+            if(stats.stuck()||transport.readTrouble())abortLink();
+            else fail(new IOException("영상 표시가 멈춰 연결을 종료했습니다"));
+            return;
+        }
+        if(action==StreamHealth.PROBE||now>=nextProbe&&transport.quietMillis()>12000){
+            nextProbe=now+15000;probe();
+        }
+        if(!videoVisible)return;
+        boolean battery=now>=nextBattery,app=followApp&&now>=nextForeground;
+        if(!(battery||app||keyboardRequested)||!inspecting.compareAndSet(false,true))return;
+        if(battery)nextBattery=now+30000;
+        if(app)nextForeground=now+3000;
+        try{monitor.execute(()->{
+            try{
+                if(keyboardRequested){
+                    keyboardRequested=false;
+                    // Missing permission to inspect the kernel list is inconclusive.
+                    String result=adb.shell("cat /proc/bus/input/devices 2>/dev/null | grep '^N: Name='");
+                    if(result.contains("N: Name=")&&!result.contains("DeX Tablet Keyboard")){
+                        Thread.sleep(750);
+                        String again=adb.shell("cat /proc/bus/input/devices 2>/dev/null | grep '^N: Name='");
+                        if(again.contains("N: Name=")&&!again.contains("DeX Tablet Keyboard"))disableHid();
+                    }
+                }
+                if(battery&&isReady())listener.battery(PhoneInfo.battery(adb.shell("dumpsys battery")));
+                if(app&&isReady()&&videoVisible){
+                    String target=PhoneInfo.foreground(adb.shell(
+                        "dumpsys activity activities | grep -E 'Display #|ResumedActivity|mFocusedApp'"),displayId);
+                    if(target!=null)listener.foreground(target);
+                }
+            }catch(IOException ignored){}catch(InterruptedException e){Thread.currentThread().interrupt();}
+            finally{inspecting.set(false);}
+        });}catch(RejectedExecutionException e){inspecting.set(false);}
+    }
+    private void probe(){
+        if(!probing.compareAndSet(false,true))return;
+        Thread thread=new Thread(()->{
+            try{
+                if(isReady()&&!"DEX_OK".equals(adb.shell("echo DEX_OK"))&&usb.quietMillis()>15000)abortLink();
+            }catch(IOException e){if(isReady()&&usb.quietMillis()>15000)abortLink();}
+            finally{probing.set(false);}
+        },"dex-link-probe");
+        thread.setDaemon(true);thread.start();
+    }
+    private void abortLink(){
+        if(!stopping.compareAndSet(false,true))return;
+        endReason="갤럭시 USB 응답이 없어 연결을 종료했습니다";
+        Thread thread=new Thread(()->{adb.close();scheduleFinish();},"dex-link-close");
+        thread.setDaemon(true);thread.start();
+    }
+    public void applications(java.util.function.Consumer<List<String>> result){
+        try{monitor.execute(()->{
+            try{
+                check();
+                result.accept(PhoneInfo.launchers(adb.shell("cmd package query-activities --brief --components"
+                        +" -a android.intent.action.MAIN -c android.intent.category.LAUNCHER")));
+            }catch(IOException e){result.accept(Collections.emptyList());}
+        });}catch(RejectedExecutionException e){result.accept(Collections.emptyList());}
     }
     public String performance(){return stats.snapshot(controls);}
     public boolean overloaded(AdaptiveQuality monitor,long now){
@@ -228,22 +321,53 @@ public final class DexSession implements Closeable {
         String version="unknown";
         try{version=context.getPackageManager().getPackageInfo(context.getPackageName(),0).versionName;}
         catch(android.content.pm.PackageManager.NameNotFoundException ignored){}
-        synchronized(diagnostics){return "DeX Tablet "+version+" / scrcpy 4.1\nMode: "+(config.overlay?"overlay":"virtual")
+        synchronized(diagnostics){return "DeX Tablet "+version+" / scrcpy 4.1\nMode: "+(config.mirror?"mirror":config.overlay?"overlay":"virtual")
                 +"\nRequested: "+config.width+"x"+config.height+"/"+config.dpi+"\nDisplay: "+displayId
                 +"\nDecoder: "+config.decoder+"\nMaximum FPS: "+config.fps+"\nBitrate: "+config.bitRate
                 +"\nLow latency: "+config.lowLatency+"\n"+performance()+"\nResult: "+endReason+"\n\n"+diagnostics;}
     }
     public void transferUpload(InputStream input,String name,TransferPlan plan,AdbSync.Progress progress,java.util.function.Consumer<String> complete) {
+        upload(input,name,null,plan,progress,complete);
+    }
+    void scanFolder(FolderBatch batch,String remote,android.net.Uri tree,TransferPlan scan,java.util.function.Consumer<String> result){
+        try{commands.execute(()->{
+            String error=null;
+            try{
+                checkTransfer(scan);fileSync=new AdbSync(adb);batch.download(fileSync,remote,tree);checkTransfer(scan);
+            }catch(Exception e){error=e.getMessage()==null?"폴더 읽기 실패":e.getMessage();}
+            finally{fileSync=null;}
+            result.accept(error);
+        });}catch(RejectedExecutionException e){result.accept("연결 종료");}
+    }
+    void uploadFolderItem(InputStream input,FolderBatch batch,FolderBatch.Item item,TransferPlan plan,
+            AdbSync.Progress progress,java.util.function.Consumer<String> complete){
+        if(!item.directory){upload(input,item.relative,batch,plan,progress,complete);return;}
+        try{commands.execute(()->{
+            String path=batch.destination+"/"+FolderPath.check(item.relative);
+            boolean ok=false;
+            try{
+                checkTransfer(plan);
+                ok=adb.shell("mkdir -p "+AdbWire.quote(path)+" && echo DEXTABLET_OK").endsWith("DEXTABLET_OK");
+            }catch(IOException ignored){}
+            complete.accept(ok?path:null);
+        });}catch(RejectedExecutionException e){complete.accept(null);}
+    }
+    private void upload(InputStream input,String name,FolderBatch batch,TransferPlan plan,AdbSync.Progress progress,
+                        java.util.function.Consumer<String> complete){
         if(!beginFile(input)){complete.accept(null);return;}
         Runnable task=()->{
             String destination=null,finishedPath=null;
             try(InputStream stream=input) {
-                checkTransfer(plan); String safe=(name==null?"file":name).replaceAll("[\\\\/\\p{Cntrl}]","_"); if(safe.isEmpty()) safe="file";
+                checkTransfer(plan);
+                if(batch!=null)destination=batch.destination+"/"+FolderPath.check(name);
+                else{
+                String safe=(name==null?"file":name).replaceAll("[\\\\/\\p{Cntrl}]","_"); if(safe.isEmpty()) safe="file";
                 if(safe.length()>100) safe=safe.substring(safe.length()-100);
                 String dir="/sdcard/Download/DeXTablet";
                 String result=adb.shell("mkdir -p "+AdbWire.quote(dir)+" && echo DEXTABLET_OK");
                 if(!result.endsWith("DEXTABLET_OK")) throw new IOException("갤럭시 다운로드 폴더를 만들 수 없습니다");
                 destination=dir+"/"+UUID.randomUUID()+"_"+safe;
+                }
                 fileSync=new AdbSync(adb);checkTransfer(plan);
                 fileSync.push(stream,destination,0644,n->{checkTransfer(plan);progress.bytes(n);});finishedPath=destination;
             } catch(Exception e) {
@@ -307,7 +431,7 @@ public final class DexSession implements Closeable {
         if(!finishing.compareAndSet(false,true)) return;
         stopping.set(true); ready=false;
         listener.status("연결 종료 및 화면 설정 정리 중");
-        controls.close();commands.shutdown();closeFileResource();
+        controls.close();monitor.shutdownNow();commands.shutdown();closeFileResource();
         if(media!=null) media.close();
         if(adb!=null&&!adb.isClosed()) {
             if(windowModeChanged&&displayId>0) try {

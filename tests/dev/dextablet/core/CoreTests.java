@@ -32,6 +32,186 @@ public final class CoreTests {
     static byte[] dent(String name,int mode,int size){byte[] b=utf(name);return ByteBuffer.allocate(20+b.length).order(ByteOrder.LITTLE_ENDIAN).putInt(AdbWire.command("DENT")).putInt(mode).putInt(size).putInt(0).putInt(b.length).put(b).array();}
 
     public static void main(String[] args)throws Exception{
+        test("Stale phone responses cannot echo a new local clipboard update back to Android",()->{
+            ClipSync c=new ClipSync();check(!c.receive("baseline"));
+            check(c.send("one",false));check(c.send("two",false));
+            check(!c.receive("one"));check(!c.receive("two"));
+            check(c.receive("a new phone copy"));check(!c.send("a new phone copy",false));
+            check(c.send("two",false));check(!c.receive("two"));check(c.receive("one"));
+        });
+        test("HEVC encoder constraint fallback avoids mistaking rotation, small windows or mirrors for failure",()->{
+            check(StreamOptions.codecConstrained(true,false,1280,800,512,512,1280));
+            check(!StreamOptions.codecConstrained(true,false,1920,1080,1080,1920,1280));
+            check(!StreamOptions.codecConstrained(true,false,800,496,800,480,1280));
+            check(!StreamOptions.codecConstrained(false,false,1920,1080,512,512,1280));
+            check(!StreamOptions.codecConstrained(true,true,1920,1080,512,512,1280));
+        });
+        test("Remote storage accepts only directories and ordinary files under the user storage tree",()->{
+            check(!new AdbSync.Entry("link",0120777,0).regular);
+            check(!new AdbSync.Entry("socket",0140000,0).regular);
+            check(new AdbSync.Entry("file",0100600,1).regular);
+            equal(FolderPath.remote("/sdcard/Download/자료"),"/sdcard/Download/자료");
+            rejects(()->FolderPath.remote("/sdcard/../data"));
+            rejects(()->FolderPath.remote("/sdcard"));
+            rejects(()->FolderPath.remote("/sdcard2/x"));
+            rejects(()->FolderPath.remote("/sdcard/Download/.."));
+        });
+        test("Clipboard sync learns a baseline, excludes sensitive content and never echoes",()->{
+            ClipSync sync=new ClipSync();
+            check(!sync.receive("old"));check(!sync.send("secret",true));check(sync.send("new",false));
+            check(!sync.receive("old"));check(!sync.receive("new"));check(sync.receive("phone"));
+            check(!sync.send("phone",false));check(!sync.receive("phone"));
+            sync.pause();check(!sync.receive("while away"));check(!sync.receive(""));
+        });
+        test("Folder batch paths retain nesting, reject traversal, and disambiguate identical names",()->{
+            FolderPath path=new FolderPath();
+            equal(path.child("","Docs"),"Docs");equal(path.child("Docs","a.txt"),"Docs/a.txt");
+            equal(path.child("Docs","a.txt"),"Docs/a (2).txt");
+            equal(path.child("Other","a.txt"),"Other/a.txt");
+            rejects(()->path.child("A",".."));rejects(()->path.child("..","b"));
+            rejects(()->path.child("/temp","b"));rejects(()->path.child("a","b/c"));
+            equal(FolderPath.parent("a/b/hello.txt"),"a/b");
+            equal(FolderPath.leaf("a/b/hello.txt"),"hello.txt");
+        });
+        test("Shortcuts can be rebound or disabled and never steal old F8/F9 touch positions",()->{
+            Hotkeys h=new Hotkeys();
+            equal(h.resolve(139,0),Hotkeys.GAME);equal(h.resolve(111,3),Hotkeys.EXIT);
+            h.protectLegacy(new HashSet<>(Arrays.asList(138,139)));
+            equal(h.resolve(139,0),-1);equal(h.resolve(139,3),Hotkeys.GAME);
+            rejects(()->h.bind(Hotkeys.LOOK,139,3));
+            h.bind(Hotkeys.GAME,42,5);h.bind(Hotkeys.EXIT,0,0);
+            Hotkeys copy=Hotkeys.read(h.encode());equal(copy.resolve(42,5),Hotkeys.GAME);
+            equal(copy.resolve(111,3),-1);equal(copy.resolve(42,0),-1);
+        });
+        test("Full input queue releases every gamepad separately from the keyboard",()->{
+            ControlQueue q=new ControlQueue();ControllerHid c=new ControllerHid(3);c.button(96,true);
+            q.offer(c.report());q.take();for(int i=0;i<256;i++)q.offer(ScrcpyWire.refresh());
+            check(!q.offer(ScrcpyWire.refresh()));c.reset();bytes(q.take(),c.report());
+            q.offer(c.destroy());q.take();for(int i=0;i<257;i++)q.offer(ScrcpyWire.refresh());equal(q.depth(),0);
+        });
+        test("Controller reports preserve face buttons, trigger range, dead zone, d-pad and cleanup",()->{
+            ControllerHid c=new ControllerHid(2);
+            check(c.create()[0]==12);equal(ByteBuffer.wrap(c.create()).getShort(1),(short)2);
+            c.sticks(1,-1,.02f,0,.5f,1,1,-1);c.button(96,true);c.button(103,true);
+            byte[] b=c.report();ByteBuffer state=ByteBuffer.wrap(b).order(ByteOrder.LITTLE_ENDIAN);
+            equal(b.length,20);equal(b[0],(byte)13);
+            equal(state.getShort(5),(short)32767);equal(state.getShort(7),(short)-32767);
+            equal(state.getShort(9),(short)0);equal(state.getShort(13),(short)512);
+            equal(state.getShort(15),(short)1023);equal(b[19],(byte)2);
+            check((b[17]&1)!=0);check(c.button(19,true));
+            check(!c.button(45,true));c.reset();
+            for(int i=5;i<20;i++)equal(c.report()[i],(byte)0);
+            bytes(c.destroy(),new byte[]{14,0,2});
+        });
+        test("Batched mouse deltas, separate sensitivity and inversion preserve the whole gesture",()->{
+            ArrayList<byte[]> events=new ArrayList<>();GamePad g=new GamePad(new TouchState(events::add));
+            GameProfiles.Profile p=new GameProfiles().current();p.look=true;p.sensitivity=150;p.sensitivityY=50;p.invertY=true;
+            p.lookX=p.lookY=5000;
+            g.movement(1,2);g.movement(2,4);g.movement(3,6);g.flush(p,1920,1080);
+            ByteBuffer last=ByteBuffer.wrap(events.get(events.size()-1));
+            equal(last.getInt(10),969);equal(last.getInt(14),534);
+            p.acceleration=100;g.look(50,0,p,1920,1080);
+            check(ByteBuffer.wrap(events.get(events.size()-1)).getInt(10)>1044);
+            g.movement(30,30);g.release();int before=events.size();g.flush(p,1920,1080);equal(events.size(),before);
+        });
+        test("Per-aspect game layouts, app association and safe profile exchange preserve v1 positions",()->{
+            GameProfiles g=new GameProfiles();g.create("Arcade");
+            g.link("dev.arcade");g.current().sensitivityY=150;g.current().invertY=true;g.current().acceleration=20;
+            g.aspect(1920,1080);g.current().mapping.put(40,new int[]{1000,2000});
+            g.current().anchorX=987;
+            g.aspect(2560,1600);g.current().mapping.get(40)[0]=4321;g.current().anchorX=2000;
+            g.aspect(1080,1920);g.current().mapping.remove(40);
+            g.aspect(1920,1080);equal(g.current().mapping.get(40)[0],1000);equal(g.current().anchorX,987);
+            g.create("Other");rejects(()->g.link("dev.arcade"));
+            GameProfiles r=GameProfiles.importText(g.exportText());
+            check(r.activate("dev.arcade"));r.aspect(2560,1600);
+            equal(r.current().mapping.get(40)[0],4321);equal(r.current().anchorX,2000);
+            equal(r.current().sensitivityY,150);check(r.current().invertY);
+            r.aspect(720,1280);check(!r.current().mapping.containsKey(40));
+            rejects(()->GameProfiles.importText("bogus"));rejects(()->GameProfiles.importText(g.exportText()+"?"));
+            check(!r.activate("missing.app"));
+            GameProfiles old=GameProfiles.read("AQABAAFRAQAABqQdsByEEyQKAGQAAQAAAC0M5Bos",Collections.emptySet(),true);
+            equal(old.name(),"Q");equal(old.current().mapping.get(45)[0],3300);
+        });
+        test("Phone reports select apps only on the DeX display and expose charging level",()->{
+            String tasks="Display #0 (activities from top to bottom):\n  mResumedActivity: ActivityRecord{aaa u0 dev.phone/.Main t1}\n"+
+                    "Display #23 (activities from top to bottom):\n  topResumedActivity=ActivityRecord{f02 u0 org.example.arcade/.Home t4}\n";
+            equal(PhoneInfo.foreground(tasks,23),"org.example.arcade");
+            equal(PhoneInfo.foreground(tasks,0),"dev.phone");equal(PhoneInfo.foreground(tasks,2),null);
+            equal(PhoneInfo.battery("  status: 2\n  level: 50\n  scale: 200\n"),"25% · 충전 중");
+            equal(PhoneInfo.battery("no access"),"확인 불가");
+            equal(PhoneInfo.launchers("net.game/.Home\nnet.game/.Other\norg.browser/app.ui.Home\nno shell\n"),
+                    Arrays.asList("net.game","org.browser"));
+        });
+        test("Mirror and virtual sessions use distinct scrcpy options and validated app actions",()->{
+            check(StreamOptions.screen(2,0,1920,1080,160,true).contains("display_id=0 max_size=1920"));
+            check(!StreamOptions.screen(2,0,1920,1080,160,true).contains("new_display"));
+            check(StreamOptions.screen(0,0,1920,1080,160,true).contains("new_display=1920x1080/160 flex_display=true"));
+            equal(StreamOptions.screen(1,4,1920,1080,160,true)," display_id=4");
+            rejects(()->StreamOptions.screen(1,0,1920,1080,160,true));
+            bytes(ScrcpyWire.startApp("dev.game"),concat(new byte[]{16,8},utf("dev.game")));
+            rejects(()->ScrcpyWire.startApp("+dev.game"));
+            rejects(()->ScrcpyWire.startApp("foo;echo injected"));
+            bytes(ScrcpyWire.power(false),new byte[]{10,0});bytes(ScrcpyWire.refresh(),new byte[]{17});
+            equal(ScrcpyWire.H265,0x68323635);
+        });
+        test("Benchmark compares only busy seconds, recommends a sensible decoder-supported setting",()->{
+            float[][] samples=new float[10][];
+            for(int i=0;i<10;i++)samples[i]=new float[]{60,59,9,17,11,4};
+            check(Tuning.assess(samples,60,1920,1280).contains("유지"));
+            for(int i=0;i<10;i++)samples[i]=new float[]{60,25,6,60,128,4};
+            check(Tuning.assess(samples,60,1920,1280).contains("1600"));
+            check(Tuning.assess(samples,120,1280,1280).contains("90 FPS"));
+            for(int i=0;i<10;i++)samples[i]=new float[]{1,1,0,0,0,0};
+            check(Tuning.assess(samples,60,1920,1280).contains("부족"));
+        });
+        test("Live bitrate, cadence and output backpressure stay meaningful across HUD toggles",()->{
+            AtomicLong clock=new AtomicLong(1000000000L);
+            SessionStats s=new SessionStats(clock::get);
+            s.frame(600000);s.presented(1000000000L);
+            s.frame(400000);s.presented(1033000000L);
+            clock.addAndGet(1000000000L);s.tick();
+            equal(s.series().length,1);equal(Math.round(s.series()[0][2]),8);
+            equal(Math.round(s.series()[0][3]),33);
+            for(int i=0;i<65;i++){clock.addAndGet(1000000000L);s.tick();}
+            equal(s.series().length,60);
+            equal(Math.round(s.series()[59][2]),0);
+            s.sentPacket();clock.addAndGet(3500000000L);check(s.stuck());
+            s.acknowledged();check(!s.stuck());
+        });
+        test("Recovery ignores idle desktops, refreshes stalled output once, probes transport before stopping",()->{
+            StreamHealth h=new StreamHealth();
+            for(int i=0;i<40;i++)equal(h.inspect(i*1000L,7,7,false,false),StreamHealth.NONE);
+            equal(h.inspect(41000,20,7,false,false),StreamHealth.NONE);
+            equal(h.inspect(44000,40,7,false,false),StreamHealth.REFRESH);
+            equal(h.inspect(45000,50,7,false,false),StreamHealth.NONE);
+            equal(h.inspect(48000,60,7,false,false),StreamHealth.PROBE);
+            equal(h.inspect(49000,70,7,false,false),StreamHealth.NONE);
+            equal(h.inspect(51000,71,8,false,false),StreamHealth.NONE);
+            equal(h.inspect(53000,71,8,true,true),StreamHealth.NONE);
+            equal(h.inspect(57000,71,8,true,true),StreamHealth.PROBE);
+            equal(h.inspect(72000,71,8,true,true),StreamHealth.DISCONNECT);
+            h.reset();
+            equal(h.inspect(76000,30,8,false,false),StreamHealth.NONE);
+        });
+        test("Slow active streams are not treated as static and recovery never loops on a still frame",()->{
+            AdaptiveQuality q=new AdaptiveQuality();
+            check(!q.sample(0,0,0,0,0,0));
+            for(int i=1;i<=5;i++)equal(q.sample(1000*i,8*i,i,7*i,100000000L,0),i==5);
+            for(int i=6;i<=14;i++)check(!q.sample(1000*i,40,5,35,150000000L,150000000L));
+            equal(AdaptiveQuality.nextFps(120),90);
+            equal(AdaptiveQuality.nextFps(90),60);
+            equal(AdaptiveQuality.nextFps(60),30);
+            equal(AdaptiveQuality.nextFps(30),30);
+        });
+        test("Game mode respects readable floor and refresh budget before choosing a higher rate",()->{
+            DisplayProfile.DecoderSupport mixed=(w,h,f)->f<=60||w<=640?"hw":null;
+            DisplayProfile natural=DisplayProfile.choose(2560,1600,DisplayProfile.GAME,mixed,1280,120);
+            equal(natural.width,1920);equal(natural.fps,60);
+            equal(DisplayProfile.choose(2560,1600,DisplayProfile.GAME,mixed,640,120).fps,120);
+            equal(DisplayProfile.choose(2560,1600,DisplayProfile.GAME,(w,h,f)->"hw",1280,90).fps,90);
+            equal(DisplayProfile.choose(2560,1600,DisplayProfile.GAME,(w,h,f)->w<=960?"hw":null,1280,120).width,960);
+        });
         test("A lone control packet exposes slow or missing ADB acknowledgements without a second input",()->{
             AtomicLong now=new AtomicLong(1000000000L);
             SessionStats stats=new SessionStats(now::get);

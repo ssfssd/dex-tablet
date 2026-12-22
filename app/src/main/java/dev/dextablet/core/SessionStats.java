@@ -17,6 +17,20 @@ public final class SessionStats {
     private boolean writing,waitingAck;
     private long packetStart;
     private double displayedFps,receivedFps;
+    private long videoBytes,lastFrame;
+    private final Samples intervals=new Samples();
+    private final ArrayDeque<float[]> history=new ArrayDeque<>();
+    public synchronized void frame(int bytes){videoBytes+=bytes;received.incrementAndGet();}
+    public synchronized void presented(long nanoTime){
+        if(lastFrame!=0&&nanoTime>lastFrame&&nanoTime-lastFrame<500000000L)
+            intervals.add(clock.getAsLong(),nanoTime-lastFrame);
+        lastFrame=nanoTime;rendered.incrementAndGet();
+    }
+    public synchronized boolean stuck(){
+        long now=clock.getAsLong();
+        return (waitingAck&&now-packetStart>=3000000000L)||(writing&&now-writingSince>=3000000000L);
+    }
+    public synchronized float[][] series(){return history.toArray(new float[0][]);}
     private static final class Samples {
         final long[] timestamp=new long[384],duration=new long[384];
         int count,next;
@@ -51,7 +65,9 @@ public final class SessionStats {
         Long start=pending.remove(pts);
         if(start!=null){long now=clock.getAsLong();decode.add(now,now-start);}
     }
-    public synchronized void resetDecoder(){pending.clear();decode.count=decode.next=0;}
+    public synchronized void resetDecoder(){
+        pending.clear();decode.count=decode.next=0;intervals.count=intervals.next=0;lastFrame=0;
+    }
     private long usbDelay(long now){
         long delay=usb.percentile(now);
         return writing?Math.max(delay,now-writingSince):delay;
@@ -68,14 +84,22 @@ public final class SessionStats {
         return waitingAck?Math.max(value,now-packetStart):value;
     }
     private static String ms(long nanos){return nanos<0?"—":String.format(Locale.ROOT,"%.1f",nanos/1e6);}
-    public synchronized String snapshot(ControlQueue controls) {
+    public synchronized void tick(){
         long now=clock.getAsLong(),elapsed=now-previousTime;
         if(elapsed>=500000000L) {
             long r=rendered.get(),v=received.get();
             displayedFps=(r-previousRender)*1e9/elapsed;
             receivedFps=(v-previousReceive)*1e9/elapsed;
             previousRender=r;previousReceive=v;previousTime=now;
+            if(history.size()==60)history.removeFirst();
+            history.addLast(new float[]{(float)receivedFps,(float)displayedFps,(float)(videoBytes*8000d/elapsed),
+                    Math.max(0,intervals.percentile(now))/1e6f,Math.max(0,decode.percentile(now))/1e6f,
+                    Math.max(0,Math.max(usbDelay(now),ackDelayNanos()))/1e6f});
+            videoBytes=0;
         }
+    }
+    public synchronized String snapshot(ControlQueue controls) {
+        tick();long now=clock.getAsLong();
         return String.format(Locale.ROOT,"수신 %.0f · 표시 %.0f FPS · 생략 %d\n입력 대기 %s ms · 대기열 %d · 병합 %d\nUSB %s · 응답 %s · 디코딩 %s ms (P95)",
                 receivedFps,displayedFps,skipped.get(),ms(controls.recentWaitNanos()),controls.depth(),controls.merged(),
                 ms(usbDelay(now)),ms(ackDelayNanos()),ms(decode.percentile(now)));

@@ -4,8 +4,7 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.hardware.usb.UsbDevice;
 import android.util.Base64;
-import dev.dextablet.core.DisplayProfile;
-import dev.dextablet.core.GameProfiles;
+import dev.dextablet.core.*;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.*;
@@ -14,6 +13,11 @@ final class DeviceProfile {
     int quality, mode, width=1920,height=1080,dpi=150,fps=60,mbps=12;
     boolean audio=true,hid=true,lowLatency=true,reconnect=false,stats=false,game=false;
     boolean quick,adaptive,resize=true,customResize;
+    int floor=1280,opacity=75,controlX=10000,controlY=0;
+    boolean hevc,background,controller,clipSync,showMap,autoProfile=true,autoMeasure=true,hideControl=true;
+    String startup="";
+    final Set<String> favorites=new TreeSet<>();
+    Hotkeys shortcuts=new Hotkeys();
     GameProfiles games=new GameProfiles();
     static final int[] RATES={30,60,90,120};
     static String key(UsbDevice device){
@@ -39,7 +43,23 @@ final class DeviceProfile {
         a.resize=p.getBoolean("resize",true);a.customResize=p.getBoolean("customResize",false);
         a.games=GameProfiles.read(p.getString("gameProfiles",null),p.getStringSet("mapping",Collections.emptySet()),
                 p.getBoolean("mouse",true));
+        a.floor=p.getInt("floor",1280);a.opacity=p.getInt("opacity",75);
+        a.controlX=p.getInt("controlX",10000);a.controlY=p.getInt("controlY",0);
+        a.hevc=p.getBoolean("hevc",false);a.background=p.getBoolean("background",false);
+        a.controller=p.getBoolean("controller",false);a.clipSync=p.getBoolean("sync",false);
+        a.showMap=p.getBoolean("showMap",false);a.autoProfile=p.getBoolean("autoProfile",true);
+        a.autoMeasure=p.getBoolean("autoMeasure",true);a.hideControl=p.getBoolean("hideControl",true);
+        a.startup=p.getString("startup","");
+        a.favorites.addAll(p.getStringSet("favorites",Collections.emptySet()));
+        a.shortcuts=Hotkeys.read(p.getString("hotkeys",null));
+        if(!p.contains("hotkeys"))a.shortcuts.protectLegacy(a.games.mappedKeys());
         return a;
+    }
+    void retainPersonalSettings(DeviceProfile saved){
+        games=saved.games;game=saved.game;shortcuts=saved.shortcuts;
+        startup=saved.startup;favorites.clear();favorites.addAll(saved.favorites);
+        controlX=saved.controlX;controlY=saved.controlY;
+        showMap=saved.showMap;
     }
     void save(Context context,String key){
         if(key==null)return;
@@ -49,16 +69,33 @@ final class DeviceProfile {
             .putBoolean("hid",hid).putBoolean("low",lowLatency).putBoolean("reconnect",reconnect)
             .putBoolean("stats",stats).putBoolean("game",game).putBoolean("quick",quick)
             .putBoolean("adaptive",adaptive).putBoolean("resize",resize).putBoolean("customResize",customResize)
+            .putInt("floor",floor).putInt("opacity",opacity).putInt("controlX",controlX).putInt("controlY",controlY)
+            .putBoolean("hevc",hevc).putBoolean("background",background).putBoolean("controller",controller)
+            .putBoolean("sync",clipSync).putBoolean("showMap",showMap).putBoolean("autoProfile",autoProfile)
+            .putBoolean("autoMeasure",autoMeasure).putBoolean("hideControl",hideControl).putString("startup",startup)
+            .putStringSet("favorites",new HashSet<>(favorites)).putString("hotkeys",shortcuts.encode())
             .putString("gameProfiles",games.encode()).remove("mapping").remove("mouse").apply();
     }
     DexSession.Config config(int viewWidth,int viewHeight,TabletCapabilities capabilities){
-        DisplayProfile display=quality==3?DisplayProfile.custom(width,height,dpi,fps,mbps,capabilities)
-            :DisplayProfile.choose(viewWidth,viewHeight,quality,capabilities);
+        return config(viewWidth,viewHeight,capabilities,120,hevc);
+    }
+    DexSession.Config config(int viewWidth,int viewHeight,TabletCapabilities capabilities,int refresh,boolean preferHevc){
+        boolean h265=preferHevc&&capabilities.hevcAvailable();
+        DisplayProfile.DecoderSupport support=capabilities.codec(h265);
+        DisplayProfile display;
+        try{
+            display=quality==DisplayProfile.CUSTOM?DisplayProfile.custom(width,height,dpi,fps,mbps,support)
+                    :DisplayProfile.choose(viewWidth,viewHeight,quality,support,floor,refresh);
+        }catch(IllegalArgumentException e){
+            if(h265)return config(viewWidth,viewHeight,capabilities,refresh,false);
+            throw e;
+        }
         DexSession.Config config=new DexSession.Config();
+        config.hevc=h265;config.mirror=mode==2;config.controller=controller;
         config.width=display.width;config.height=display.height;config.dpi=display.dpi;
         config.fps=display.fps;config.bitRate=display.bitRate;config.decoder=display.decoder;
         config.overlay=mode==1;config.audio=audio;config.hid=hid;config.lowLatency=lowLatency||quality==DisplayProfile.GAME;
-        config.flex=resize&&!config.overlay&&(quality!=DisplayProfile.CUSTOM||customResize);
+        config.flex=resize&&mode==0&&(quality!=DisplayProfile.CUSTOM||customResize);
         config.edgeLimit=quality==DisplayProfile.CUSTOM?Math.max(width,height)
                 :quality==DisplayProfile.SHARP?2560:quality==DisplayProfile.LIGHT?1280:1920;
         return config;

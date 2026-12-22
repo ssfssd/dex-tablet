@@ -1,9 +1,17 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.dextablet" android:versionCode="5" android:versionName="0.6.0">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.dextablet" android:versionCode="6" android:versionName="0.7.0">
     <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="35"/>
     <uses-feature android:name="android.hardware.usb.host" android:required="true"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE"/>
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <application android:label="DeX Tablet" android:theme="@android:style/Theme.Material.NoActionBar"
         android:allowBackup="false" android:supportsRtl="true" android:usesCleartextTraffic="false" android:enableOnBackInvokedCallback="false"
         android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher">
+        <!-- USB is the connectedDevice prerequisite. Permission is requested per device
+             and rechecked before starting. Lint 8.2 only recognizes the non-USB alternatives. -->
+        <service xmlns:tools="http://schemas.android.com/tools" tools:ignore="ForegroundServicePermission"
+            android:name=".ConnectionService" android:exported="false"
+            android:foregroundServiceType="connectedDevice" android:stopWithTask="true"/>
         <activity android:name=".MainActivity" android:exported="true"
             android:launchMode="singleTop"
             android:configChanges="orientation|screenSize|keyboard|keyboardHidden|smallestScreenSize|density"

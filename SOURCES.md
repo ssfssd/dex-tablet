@@ -1,12 +1,21 @@
 # 프로토콜과 의존성 출처
 
-2026-10-29 최초 확인. 0.6.0의 가상화면 크기 조절, USB 연결과 마우스 캡처 자료는 2026-12-22에 확인했습니다. 실기기 검증 범위는 [검증 기록](VALIDATION.md)에 별도로 적었습니다.
+2026-10-29 최초 확인. 0.7.0의 영상·입력·앱 실행과 USB 연결 자료는 2026-12-22에 확인했습니다. 실기기 검증 범위는 [검증 기록](VALIDATION.md)에 별도로 적었습니다.
 
 | 항목 | 출처 |
 |---|---|
 | scrcpy 4.1 서버 | https://github.com/Genymobile/scrcpy/releases/tag/v4.1 |
 | 포함 바이너리 | https://github.com/Genymobile/scrcpy/releases/download/v4.1/scrcpy-server-v4.1 |
 | 미디어 헤더 | https://github.com/Genymobile/scrcpy/blob/v4.1/server/src/main/java/com/genymobile/scrcpy/device/Streamer.java |
+| 가상화면과 앱 실행 | https://github.com/Genymobile/scrcpy/blob/v4.1/doc/virtual-display.md |
+| 게임패드 전송 | https://github.com/Genymobile/scrcpy/blob/v4.1/doc/gamepad.md |
+| 전원·앱 실행·클립보드 처리 | https://github.com/Genymobile/scrcpy/blob/v4.1/server/src/main/java/com/genymobile/scrcpy/control/Controller.java |
+| 영상 코덱 식별자 | https://github.com/Genymobile/scrcpy/blob/v4.1/server/src/main/java/com/genymobile/scrcpy/video/VideoCodec.java |
+| USB 포그라운드 서비스 | https://developer.android.com/develop/background-work/services/fgs/service-types#connected-device |
+| Android 앱 간 드래그 | https://developer.android.com/develop/ui/views/touch-and-input/drag-drop/multi-window |
+| Android 게임패드 입력 | https://developer.android.com/develop/ui/views/touch-and-input/game-controllers/controller-input |
+| Android 클립보드 | https://developer.android.com/develop/ui/views/touch-and-input/copy-paste |
+| 포인터 이동 이벤트 | https://developer.android.com/reference/android/view/MotionEvent |
 | 제어 메시지 | https://github.com/Genymobile/scrcpy/blob/v4.1/server/src/main/java/com/genymobile/scrcpy/control/ControlMessageReader.java |
 | 가상화면 크기 변경 옵션 | https://github.com/Genymobile/scrcpy/blob/v4.1/server/src/main/java/com/genymobile/scrcpy/Options.java |
 | 가상화면 크기 변경 메시지 | https://github.com/Genymobile/scrcpy/blob/v4.1/server/src/main/java/com/genymobile/scrcpy/control/ControlMessage.java |

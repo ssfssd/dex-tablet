@@ -10,8 +10,77 @@ public final class GameProfiles {
         public final Map<Integer,int[]> mapping=new TreeMap<>();
         public boolean mouseTouch=true,stick,look;
         public int anchorX=1700,anchorY=7600,lookX=7300,lookY=4900,radius=10,sensitivity=100;
+        public int sensitivityY=100,acceleration;
+        public boolean invertX,invertY;
+        private String packageId="";
+        public String app(){return packageId;}
+        private int aspect;
+        private final Map<Integer,Layout> layouts=new TreeMap<>();
+        private void switchTo(int key){
+            if(aspect==key||key==0)return;
+            if(aspect!=0)layouts.put(aspect,new Layout(this));
+            aspect=key;
+            Layout saved=layouts.remove(key);
+            if(saved!=null)saved.restore(this);
+        }
         private String name;
         private Profile(String name){this.name=name;}
+    }
+    private static final class Layout {
+        final Map<Integer,int[]> points=new TreeMap<>();
+        int ax,ay,lx,ly,radius;
+        Layout(Profile p){
+            ax=p.anchorX;ay=p.anchorY;lx=p.lookX;ly=p.lookY;radius=p.radius;
+            for(Map.Entry<Integer,int[]> e:p.mapping.entrySet())points.put(e.getKey(),e.getValue().clone());
+        }
+        void restore(Profile p){
+            p.anchorX=ax;p.anchorY=ay;p.lookX=lx;p.lookY=ly;p.radius=radius;
+            p.mapping.clear();p.mapping.putAll(points);
+        }
+        void write(DataOutputStream out)throws IOException{
+            out.writeShort(ax);out.writeShort(ay);out.writeShort(lx);out.writeShort(ly);
+            out.writeByte(radius);out.writeShort(points.size());
+            for(Map.Entry<Integer,int[]> e:points.entrySet()){
+                out.writeInt(e.getKey());out.writeShort(e.getValue()[0]);out.writeShort(e.getValue()[1]);
+            }
+        }
+    }
+    private int aspect;
+    public void aspect(int width,int height){
+        if(width<1||height<1)return;
+        double ratio=(double)Math.max(width,height)/Math.min(width,height);
+        int group=ratio<1.17?1:ratio<1.42?2:ratio<1.55?3:ratio<1.69?4:ratio<1.91?5:6;
+        aspect=width>=height?group:group+6;
+        current().switchTo(aspect);
+    }
+    public boolean hasLinked(){for(Profile p:list)if(!p.packageId.isEmpty())return true;return false;}
+    public Set<Integer> mappedKeys(){
+        Set<Integer> keys=new HashSet<>();
+        for(Profile p:list){
+            keys.addAll(p.mapping.keySet());
+            for(Layout l:p.layouts.values())keys.addAll(l.points.keySet());
+        }
+        return keys;
+    }
+    public int linked(String id){
+        if(id!=null&&!id.isEmpty())for(int i=0;i<list.size();i++)if(id.equals(list.get(i).packageId))return i;
+        return -1;
+    }
+    public boolean activate(String id){int i=linked(id);if(i<0)return false;select(i);return true;}
+    public void link(String id){
+        if(!id.isEmpty()&&!StreamOptions.packageName(id))throw new IllegalArgumentException("앱의 패키지 이름을 확인하세요");
+        int index=linked(id);
+        if(index>=0&&index!=active)throw new IllegalArgumentException("다른 프로필에서 사용 중인 앱입니다");
+        current().packageId=id;
+    }
+    public static final int MAX_TEXT=2*1024*1024;
+    private static final String HEADER="DeXTablet Games 1\n";
+    public String exportText(){return HEADER+encode();}
+    public static GameProfiles importText(String text){
+        if(text==null||text.length()>MAX_TEXT||!text.startsWith(HEADER))
+            throw new IllegalArgumentException("DeX Tablet 매핑 파일이 아닙니다");
+        try{return decode(text.substring(HEADER.length()).trim());}
+        catch(IOException|IllegalArgumentException ex){throw new IllegalArgumentException("게임 프로필 데이터가 잘못되었습니다");}
     }
     private final List<Profile> list=new ArrayList<>();
     private int active;
@@ -24,7 +93,7 @@ public final class GameProfiles {
         return result;
     }
     public int index(){return active;}
-    public void select(int index){active=range(index,0,list.size()-1);}
+    public void select(int index){active=range(index,0,list.size()-1);current().switchTo(aspect);}
     private String validName(String name){
         name=name.trim();
         if(name.isEmpty()||name.length()>32||name.indexOf('\n')>=0)
@@ -34,14 +103,14 @@ public final class GameProfiles {
     }
     public void create(String name){
         if(list.size()>=LIMIT)throw new IllegalArgumentException("프로필은 32개까지 만들 수 있습니다");
-        list.add(new Profile(validName(name)));active=list.size()-1;
+        list.add(new Profile(validName(name)));select(list.size()-1);
     }
     public void rename(String name){
         if(!name().equals(name.trim()))current().name=validName(name);
     }
     public void deleteCurrent(){
         if(list.size()==1)throw new IllegalArgumentException("프로필 한 개는 남겨 두세요");
-        list.remove(active);active=Math.min(active,list.size()-1);
+        list.remove(active);select(Math.min(active,list.size()-1));
     }
     public static int unit(int pixel,int extent){
         return (int)Math.round((double)SCALE*clamp(pixel,extent)/Math.max(1,extent-1));
@@ -57,33 +126,49 @@ public final class GameProfiles {
     public String encode(){
         ByteArrayOutputStream bytes=new ByteArrayOutputStream();
         try(DataOutputStream out=new DataOutputStream(bytes)){
-            out.writeByte(1);out.writeByte(active);out.writeByte(list.size());
-            for(Profile item:list){
-                out.writeUTF(item.name);out.writeBoolean(item.mouseTouch);out.writeBoolean(item.stick);out.writeBoolean(item.look);
-                out.writeShort(item.anchorX);out.writeShort(item.anchorY);out.writeShort(item.lookX);out.writeShort(item.lookY);
-                out.writeByte(item.radius);out.writeShort(item.sensitivity);out.writeShort(item.mapping.size());
-                for(Map.Entry<Integer,int[]> e:item.mapping.entrySet()){
-                    out.writeInt(e.getKey());out.writeShort(e.getValue()[0]);out.writeShort(e.getValue()[1]);
+            out.writeByte(2);out.writeByte(active);out.writeByte(list.size());
+            for(Profile p:list){
+                out.writeUTF(p.name);out.writeBoolean(p.mouseTouch);out.writeBoolean(p.stick);out.writeBoolean(p.look);
+                out.writeUTF(p.packageId);out.writeShort(p.sensitivity);out.writeShort(p.sensitivityY);
+                out.writeByte(p.acceleration);out.writeBoolean(p.invertX);out.writeBoolean(p.invertY);
+                out.writeByte(p.aspect);new Layout(p).write(out);
+                out.writeByte(p.layouts.size());
+                for(Map.Entry<Integer,Layout> entry:p.layouts.entrySet()){
+                    out.writeByte(entry.getKey());entry.getValue().write(out);
                 }
             }
         }catch(IOException impossible){throw new IllegalStateException(impossible);}
         return Base64.getEncoder().encodeToString(bytes.toByteArray());
     }
     private static int readUnit(DataInputStream in)throws IOException{return range(in.readUnsignedShort(),0,SCALE);}
+    private static void readLayout(DataInputStream in,Profile p,boolean legacy)throws IOException{
+        p.anchorX=readUnit(in);p.anchorY=readUnit(in);p.lookX=readUnit(in);p.lookY=readUnit(in);
+        p.radius=range(in.readUnsignedByte(),2,30);
+        if(legacy)p.sensitivityY=p.sensitivity=range(in.readUnsignedShort(),10,400);
+        int bindings=range(in.readUnsignedShort(),0,1024);
+        for(int k=0;k<bindings;k++){
+            int key=range(in.readInt(),1,65535);
+            if(p.mapping.put(key,new int[]{readUnit(in),readUnit(in)})!=null)throw new IOException("중복 키");
+        }
+    }
     private static GameProfiles decode(String encoded)throws IOException{
         GameProfiles g=new GameProfiles();g.list.clear();
         try(DataInputStream in=new DataInputStream(new ByteArrayInputStream(Base64.getDecoder().decode(encoded)))){
-            range(in.readUnsignedByte(),1,1);
+            int version=range(in.readUnsignedByte(),1,2);
             int idx=in.readUnsignedByte(),count=range(in.readUnsignedByte(),1,LIMIT);
             for(int i=0;i<count;i++){
                 g.create(in.readUTF());Profile p=g.current();
                 p.mouseTouch=in.readBoolean();p.stick=in.readBoolean();p.look=in.readBoolean();
-                p.anchorX=readUnit(in);p.anchorY=readUnit(in);p.lookX=readUnit(in);p.lookY=readUnit(in);
-                p.radius=range(in.readUnsignedByte(),2,30);p.sensitivity=range(in.readUnsignedShort(),10,400);
-                int bindings=range(in.readUnsignedShort(),0,1024);
-                for(int k=0;k<bindings;k++){
-                    int key=range(in.readInt(),1,65535);
-                    p.mapping.put(key,new int[]{readUnit(in),readUnit(in)});
+                if(version==1){readLayout(in,p,true);continue;}
+                g.link(in.readUTF());p.sensitivity=range(in.readUnsignedShort(),10,400);
+                p.sensitivityY=range(in.readUnsignedShort(),10,400);p.acceleration=range(in.readUnsignedByte(),0,100);
+                p.invertX=in.readBoolean();p.invertY=in.readBoolean();p.aspect=range(in.readUnsignedByte(),0,12);
+                readLayout(in,p,false);
+                int extra=range(in.readUnsignedByte(),0,11);
+                for(int j=0;j<extra;j++){
+                    int key=range(in.readUnsignedByte(),1,12);
+                    if(key==p.aspect||p.layouts.containsKey(key))throw new IOException("중복 화면");
+                    Profile other=new Profile("");readLayout(in,other,false);p.layouts.put(key,new Layout(other));
                 }
             }
             g.select(idx);if(in.read()!=-1)throw new IOException("잘못된 프로필 형식");

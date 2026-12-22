@@ -65,15 +65,15 @@ public final class AdbSync {
         }finally{transfer=null;}
     }
     public static final class Entry {
-        public final String name; public final boolean directory; public final long size;
-        Entry(String name,int mode,long size) { this.name=name; this.directory=(mode&0170000)==0040000; this.size=size; }
+        public final String name; public final boolean directory,regular; public final long size;
+        Entry(String name,int mode,long size) { this.name=name; this.directory=(mode&0170000)==0040000; this.regular=(mode&0170000)==0100000; this.size=size; }
     }
     public List<Entry> list(String path) throws IOException {
         try(AdbConnection.Stream s=adb.open("sync:")) {
-            s.readTimeoutMs=10000; s.write(message("LIST",path.getBytes(StandardCharsets.UTF_8)));
+            transfer=s;checkCancelled();s.readTimeoutMs=10000; s.write(message("LIST",path.getBytes(StandardCharsets.UTF_8)));
             List<Entry> result=new ArrayList<>();
             while(true) {
-                int id=ByteBuffer.wrap(AdbWire.readFully(s,4)).order(ByteOrder.LITTLE_ENDIAN).getInt();
+                checkCancelled();int id=ByteBuffer.wrap(AdbWire.readFully(s,4)).order(ByteOrder.LITTLE_ENDIAN).getInt();
                 if(id==AdbWire.command("FAIL")) throw failure(s,ByteBuffer.wrap(AdbWire.readFully(s,4)).order(ByteOrder.LITTLE_ENDIAN).getInt());
                 ByteBuffer h=ByteBuffer.wrap(AdbWire.readFully(s,16)).order(ByteOrder.LITTLE_ENDIAN);
                 if(id==AdbWire.command("DONE")) break;
@@ -81,9 +81,11 @@ public final class AdbSync {
                 int mode=h.getInt(); long size=Integer.toUnsignedLong(h.getInt()); h.getInt(); int len=h.getInt();
                 if(len<1||len>4096||result.size()>5000) throw new IOException("파일 목록 제한 초과");
                 String name=new String(AdbWire.readFully(s,len),StandardCharsets.UTF_8);
-                if(!name.equals(".")&&!name.equals("..")&&!name.contains("/")&&!name.contains("\0")) result.add(new Entry(name,mode,size));
+                if(!name.equals(".")&&!name.equals("..")&&!name.contains("/")&&!name.contains("\0")) {
+                    Entry item=new Entry(name,mode,size);if(item.directory||item.regular)result.add(item);
+                }
             }
             result.sort(Comparator.comparing((Entry e)->!e.directory).thenComparing(e->e.name)); return result;
-        }
+        }finally{transfer=null;}
     }
 }

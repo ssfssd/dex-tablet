@@ -26,11 +26,22 @@ public final class DisplayProfile {
     // Preserve persisted values 0..3 from 0.5.0.
     public static final int AUTO=0, SHARP=1, LIGHT=2, CUSTOM=3, SMOOTH=4, OFFICE=5, GAME=6;
     public static DisplayProfile choose(int viewWidth,int viewHeight,int quality,DecoderSupport support) {
+        return choose(viewWidth,viewHeight,quality,support,1280,120);
+    }
+    public static DisplayProfile choose(int viewWidth,int viewHeight,int quality,DecoderSupport support,int floor,int refresh) {
         int requested=quality==SHARP?2560:quality==LIGHT?1280:1920;
         int[] rates=quality==LIGHT?new int[]{30}:quality==GAME?new int[]{120,90,60,30}
                 :quality==SMOOTH?new int[]{90,60,30}:new int[]{60,30};
         boolean fluid=quality==AUTO||quality==SMOOTH||quality==GAME;
-        DisplayProfile p=best(viewWidth,viewHeight,requested,rates,fluid,support);
+        int minimum=Math.min(floor,Math.min(requested,Math.max(viewWidth,viewHeight))/16*16);
+        DecoderSupport capped=(w,h,f)->f<=Math.max(30,refresh)?support.decoder(w,h,f):null;
+        DisplayProfile p;
+        try{
+            p=best(viewWidth,viewHeight,requested,rates,fluid,
+                    (w,h,f)->Math.max(w,h)<minimum?null:capped.decoder(w,h,f));
+        }catch(IllegalArgumentException unavailable){
+            p=best(viewWidth,viewHeight,requested,rates,false,capped);
+        }
         if(quality==OFFICE||quality==GAME){
             int mbps=quality==OFFICE?8:p.fps>60?16:10;
             return new DisplayProfile(p.width,p.height,p.dpi,p.fps,mbps,p.decoder);

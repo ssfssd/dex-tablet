@@ -53,10 +53,17 @@ public final class ScrcpyWire {
     public static byte[] keyboardReport(byte[] report) {
         return ByteBuffer.allocate(5+report.length).put((byte)13).putShort((short)1).putShort((short)report.length).put(report).array();
     }
-    public static byte[] paste(String text) {
+    public static byte[] requestClipboard() { return new byte[]{8,0}; }
+    public static String clipboardReply(DataInputStream in) throws IOException {
+        int size=in.readInt();
+        if(size<0||size>262144) throw new IOException("클립보드 응답 오류");
+        return new String(AdbWire.readFully(in,size),StandardCharsets.UTF_8);
+    }
+    public static byte[] paste(String text) { return setClipboard(text,true); }
+    public static byte[] setClipboard(String text,boolean paste) {
         byte[] b=text.getBytes(StandardCharsets.UTF_8);
         if(b.length>256*1024-14) throw new IllegalArgumentException("붙여넣을 내용이 너무 깁니다");
-        return ByteBuffer.allocate(14+b.length).put((byte)9).putLong(0).put((byte)1).putInt(b.length).put(b).array();
+        return ByteBuffer.allocate(14+b.length).put((byte)9).putLong(0).put((byte)(paste?1:0)).putInt(b.length).put(b).array();
     }
     public static byte[] scanFile(String path) {
         byte[] b=path.getBytes(StandardCharsets.UTF_8);

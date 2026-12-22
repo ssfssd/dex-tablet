@@ -19,7 +19,11 @@ public final class MediaReceiver implements Closeable {
     private volatile AudioTrack audio;
     private final Listener listener;
     private final String decoderName;
-    public MediaReceiver(String decoderName,Listener listener) { this.decoderName=decoderName;this.listener=listener; }
+    private final boolean lowLatency;
+    private final SessionStats stats;
+    public MediaReceiver(String decoderName,boolean lowLatency,SessionStats stats,Listener listener) {
+        this.decoderName=decoderName;this.lowLatency=lowLatency;this.stats=stats;this.listener=listener;
+    }
     public void startVideo(InputStream stream,Surface surface) {
         Thread worker=new Thread(()->video(stream,surface),"dex-video"); worker.setDaemon(true); worker.start();
     }
@@ -31,11 +35,12 @@ public final class MediaReceiver implements Closeable {
             while(!closed) {
                 ScrcpyWire.Frame frame=ScrcpyWire.frame(stream);
                 if(frame.session) {
-                    if(decoder!=null) decoder.close();
+                    if(decoder!=null) { decoder.close();decoder=null; }
                     decoder=new Decoder(surface,frame.width,frame.height);
                     listener.size(frame.width,frame.height); continue;
                 }
                 if(decoder==null) throw new IOException("영상 크기 정보가 없습니다");
+                if(!frame.config)stats.received.incrementAndGet();
                 decoder.queue(frame);
             }
         } catch(Exception e) { if(!closed) listener.failed(e); }
@@ -50,15 +55,23 @@ public final class MediaReceiver implements Closeable {
             format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE,8*1024*1024);
             codec=decoderName==null?MediaCodec.createDecoderByType("video/avc"):MediaCodec.createByCodecName(decoderName);
             try {
-                if(android.os.Build.VERSION.SDK_INT>=30)try{
+                if(lowLatency&&android.os.Build.VERSION.SDK_INT>=30)try{
                     if(codec.getCodecInfo().getCapabilitiesForType("video/avc").isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency))
                         format.setInteger(MediaFormat.KEY_LOW_LATENCY,1);
                 }catch(RuntimeException ignored){}
-                codec.configure(format,surface,null,0);
+                try{codec.configure(format,surface,null,0);}
+                catch(IllegalArgumentException|MediaCodec.CodecException error){
+                    if(android.os.Build.VERSION.SDK_INT<30||!format.containsKey(MediaFormat.KEY_LOW_LATENCY))throw error;
+                    codec.reset();format.removeKey(MediaFormat.KEY_LOW_LATENCY);
+                    codec.configure(format,surface,null,0);
+                    listener.warning("디코더가 저지연 옵션을 거절해 기본 디코딩을 사용합니다");
+                }
                 codec.setOnFrameRenderedListener(new MediaCodec.OnFrameRenderedListener() {
                     boolean delivered;
                     @Override public void onFrameRendered(MediaCodec mc,long pts,long ns) {
-                        if(!closed&&!stopped&&!delivered) { delivered=true; listener.firstFrame(); }
+                        if(closed||stopped)return;
+                        stats.rendered.incrementAndGet();
+                        if(!delivered) { delivered=true; listener.firstFrame(); }
                     }
                 },new android.os.Handler(android.os.Looper.getMainLooper()));
                 codec.start();
@@ -68,7 +81,17 @@ public final class MediaReceiver implements Closeable {
                 try {
                     while(!closed&&!stopped) {
                         int index=codec.dequeueOutputBuffer(info,10000);
-                        if(index>=0) codec.releaseOutputBuffer(index,renderVideo);
+                        if(index<0)continue;
+                        // Never discard compressed reference frames. Skip only decoded
+                        // outputs when a newer image is already available.
+                        for(int drain=0;lowLatency&&renderVideo&&drain<8;drain++) {
+                            int newer=codec.dequeueOutputBuffer(info,0);
+                            if(newer<0)break;
+                            codec.releaseOutputBuffer(index,false);
+                            stats.skipped.incrementAndGet();
+                            index=newer;
+                        }
+                        codec.releaseOutputBuffer(index,renderVideo);
                     }
                 } catch(Exception e) { if(!closed&&!stopped) listener.failed(e); }
             },"dex-video-output"); output.setDaemon(true); output.start();
@@ -110,7 +133,16 @@ public final class MediaReceiver implements Closeable {
                         if(n<=0) throw new IOException("태블릿 오디오 출력 실패"); offset+=n;
                     }
                 }
-            } catch(Exception e) { if(!closed) listener.warning("소리 수신 중단: "+e.getMessage()); }
+            } catch(Exception e) {
+                if(!closed) {
+                    audio=null;
+                    if(track!=null){try{track.release();}catch(Exception ignored){}track=null;}
+                    listener.warning("소리 출력 중단 · 화면은 유지합니다: "+e.getMessage());
+                    // Keep draining the audio socket. Closing it can stop the phone's server.
+                    byte[] discard=new byte[16384];
+                    try{while(!closed&&stream.read(discard)>=0){} }catch(IOException ignored){}
+                }
+            }
             finally { audio=null; if(track!=null) { try{track.stop();}catch(Exception ignored){} track.release(); } }
         },"dex-audio"); worker.setDaemon(true); worker.start();
     }

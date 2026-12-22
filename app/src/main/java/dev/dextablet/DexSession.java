@@ -17,12 +17,14 @@ public final class DexSession implements Closeable {
         void status(String message);
         void ready();
         void stopped(String message);
+        void clipboard(String text);
+        void resetInput();
     }
     public static final class Config {
         public int width=1920,height=1280,dpi=240;
         public int fps=60,bitRate=8000000;
         public String decoder;
-        public boolean overlay,audio=true,hid=true;
+        public boolean overlay,audio=true,hid=true,lowLatency=true;
     }
     private final Context context;
     private final UsbDevice target;
@@ -31,7 +33,8 @@ public final class DexSession implements Closeable {
     private final Surface surface;
     private final ExecutorService setup=Executors.newSingleThreadExecutor();
     private final ExecutorService commands=Executors.newSingleThreadExecutor();
-    private final ThreadPoolExecutor controls=new ThreadPoolExecutor(1,1,0,TimeUnit.MILLISECONDS,new ArrayBlockingQueue<>(256));
+    private final ControlQueue controls=new ControlQueue();
+    private final SessionStats stats=new SessionStats();
     private final AtomicBoolean stopping=new AtomicBoolean();
     private final AtomicBoolean finishing=new AtomicBoolean();
     private final AtomicBoolean fileBusy=new AtomicBoolean();
@@ -73,7 +76,8 @@ public final class DexSession implements Closeable {
         check(); adb.connect(60000); check();
         String manufacturer=adb.shell("getprop ro.product.manufacturer");
         if(!manufacturer.equalsIgnoreCase("samsung")) throw new IOException("Samsung DeX를 지원하는 갤럭시를 선택하세요");
-        String serial=target.getSerialNumber();
+        String serial;
+        try{serial=target.getSerialNumber();}catch(SecurityException e){serial=null;}
         if(serial!=null&&!serial.isEmpty()) {
             journalKey=hex(MessageDigest.getInstance("SHA-256").digest((target.getVendorId()+":"+serial).getBytes(StandardCharsets.UTF_8)));
             recoverOverlay();
@@ -117,7 +121,15 @@ public final class DexSession implements Closeable {
         }
         check();
         if(config.hid) control.write(ScrcpyWire.createKeyboard(HidKeyboard.DESCRIPTOR));
-        media=new MediaReceiver(config.decoder,new MediaReceiver.Listener() {
+        Thread sender=new Thread(()->{
+            try {
+                byte[] batch;
+                while((batch=controls.take())!=null&&!stopping.get())control.write(batch);
+            } catch(InterruptedException e){Thread.currentThread().interrupt();}
+            catch(IOException e){if(!stopping.get())fail(e);}
+        },"dex-controls");
+        sender.setDaemon(true);sender.start();
+        media=new MediaReceiver(config.decoder,config.lowLatency,stats,new MediaReceiver.Listener() {
             public void size(int w,int h) { listener.size(w,h); }
             public void firstFrame() { listener.firstFrame(); }
             public void warning(String text) { listener.warning(text); }
@@ -183,7 +195,7 @@ public final class DexSession implements Closeable {
                 DataInputStream in=new DataInputStream(control);
                 while(!stopping.get()) {
                     int type=in.readUnsignedByte();
-                    if(type==0) { int length=in.readInt(); if(length<0||length>262144) throw new IOException("클립보드 응답 오류"); AdbWire.readFully(in,length); }
+                    if(type==0) listener.clipboard(ScrcpyWire.clipboardReply(in));
                     else if(type==1) in.readLong();
                     else if(type==2) { in.readUnsignedShort(); int length=in.readUnsignedShort(); AdbWire.readFully(in,length); }
                     else throw new IOException("입력 응답 오류");
@@ -193,8 +205,7 @@ public final class DexSession implements Closeable {
     }
     public void send(byte[] bytes) {
         if(!isReady()||bytes==null) return;
-        try { controls.execute(()->{ try { if(!stopping.get()) control.write(bytes); } catch(IOException e) { fail(e); } }); }
-        catch(RejectedExecutionException e) { if(!stopping.get()) fail(new IOException("입력 전달이 지연되었습니다. 다시 연결하세요")); }
+        if(!controls.offer(bytes)&&!stopping.get())listener.resetInput();
     }
     public void mute(boolean mute) { if(media!=null) media.mute(mute); }
     public void setVideoVisible(boolean visible){
@@ -203,11 +214,15 @@ public final class DexSession implements Closeable {
         // Re-encode a static desktop after frames were discarded while the document picker was open.
         if(visible&&changed)send(new byte[]{17});
     }
+    public String performance(){return stats.snapshot(controls);}
     public String diagnosticReport(){
-        synchronized(diagnostics){return "DeX Tablet 0.2.0 / scrcpy 4.1\nMode: "+(config.overlay?"overlay":"virtual")
+        String version="unknown";
+        try{version=context.getPackageManager().getPackageInfo(context.getPackageName(),0).versionName;}
+        catch(android.content.pm.PackageManager.NameNotFoundException ignored){}
+        synchronized(diagnostics){return "DeX Tablet "+version+" / scrcpy 4.1\nMode: "+(config.overlay?"overlay":"virtual")
                 +"\nRequested: "+config.width+"x"+config.height+"/"+config.dpi+"\nDisplay: "+displayId
                 +"\nDecoder: "+config.decoder+"\nMaximum FPS: "+config.fps+"\nBitrate: "+config.bitRate
-                +"\nResult: "+endReason+"\n\n"+diagnostics;}
+                +"\nLow latency: "+config.lowLatency+"\n"+performance()+"\nResult: "+endReason+"\n\n"+diagnostics;}
     }
     public void transferUpload(InputStream input,String name,AdbSync.Progress progress,java.util.function.Consumer<String> complete) {
         if(!beginFile(input)){complete.accept(null);return;}
@@ -266,7 +281,7 @@ public final class DexSession implements Closeable {
         if(!finishing.compareAndSet(false,true)) return;
         stopping.set(true); ready=false;
         listener.status("연결 종료 및 화면 설정 정리 중");
-        controls.shutdownNow();commands.shutdown();closeFileResource();
+        controls.close();commands.shutdown();closeFileResource();
         if(media!=null) media.close();
         if(adb!=null&&!adb.isClosed()) {
             if(windowModeChanged&&displayId>0) try {

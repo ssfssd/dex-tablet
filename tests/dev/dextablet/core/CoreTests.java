@@ -141,6 +141,87 @@ public final class CoreTests {
             rejects(()->DisplayProfile.choose(1920,1200,0,(w,h,fps)->null));
             rejects(()->DisplayProfile.choose(100,100,0,(w,h,fps)->"fixture"));
         });
+        test("Reconnect requires opt-in and the same identified phone; manual stop cancels it",()->{
+            ReconnectPolicy r=new ReconnectPolicy();
+            r.displayed(null,true);check(!r.waiting()&&!r.matches(null));
+            r.displayed("phone-a",false);check(!r.beginAttempt());
+            r.displayed("phone-a",true);check(r.waiting()&&r.matches("phone-a"));
+            check(!r.matches("phone-b")&&!r.matches(null));
+            check(r.beginAttempt());r.cancel();check(!r.waiting()&&!r.beginAttempt());
+        });
+        test("Failed reconnects back off, stop after three attempts and reset on display",()->{
+            ReconnectPolicy r=new ReconnectPolicy();
+            r.displayed("phone",true);equal(r.delayMs(),1000);
+            for(int i=1;i<=3;i++){check(r.beginAttempt());equal(r.delayMs(),1000*(i+1));}
+            check(!r.beginAttempt()&&!r.waiting());
+            r.displayed("phone",true);equal(r.delayMs(),1000);check(r.beginAttempt());
+        });
+        test("Custom 120 FPS preserves exact resolution, DPI and bitrate",()->{
+            DisplayProfile d=DisplayProfile.custom(1920,1080,150,120,60,
+                    (w,h,fps)->w==1920&&h==1080&&fps==120?"hardware":null);
+            equal(d.width,1920);equal(d.height,1080);equal(d.dpi,150);equal(d.fps,120);
+            equal(d.bitRate,60000000);equal(d.decoder,"hardware");
+            equal(DisplayProfile.custom(2560,1600,200,90,25,(w,h,f)->"decoder").fps,90);
+        });
+        test("Custom mode rejects invalid inputs and unsupported rates without silent downgrade",()->{
+            DisplayProfile.DecoderSupport support=(w,h,f)->f<=60?"decoder":null;
+            rejects(()->DisplayProfile.custom(1921,1080,150,60,12,support));
+            rejects(()->DisplayProfile.custom(1920,1080,10,60,12,support));
+            rejects(()->DisplayProfile.custom(1920,1080,150,55,12,support));
+            rejects(()->DisplayProfile.custom(1920,1080,150,120,12,support));
+            rejects(()->DisplayProfile.custom(1920,1080,150,60,101,support));
+        });
+        test("Coalescing 10000 pointer moves preserves edges, ids and last positions",()->{
+            ControlQueue q=new ControlQueue();
+            byte[] down=ScrcpyWire.touch(0,9,1,2,1920,1080,1,0,0);
+            byte[] key=ScrcpyWire.key(0,29,0,0);
+            check(q.offer(down));
+            for(int i=0;i<10000;i++)check(q.offer(ScrcpyWire.touch(2,i%2==0?9:15,i%1920,3,1920,1080,1,0,0)));
+            equal(q.depth(),3);equal(q.merged(),9998L);
+            check(q.offer(key));
+            byte[] move=ScrcpyWire.touch(2,9,42,56,1920,1080,1,0,0);
+            byte[] up=ScrcpyWire.touch(1,9,42,56,1920,1080,0,0,0);
+            q.offer(move);q.offer(up);
+            bytes(q.take(),concat(down,ScrcpyWire.touch(2,9,9998%1920,3,1920,1080,1,0,0),
+                    ScrcpyWire.touch(2,15,9999%1920,3,1920,1080,1,0,0),key,move,up));
+            q.close();equal(q.take(),null);
+        });
+        test("Non-motion overflow releases keys and fingers while the next input still works",()->{
+            ControlQueue q=new ControlQueue();
+            q.offer(ScrcpyWire.key(0,29,0,0));q.offer(ScrcpyWire.touch(0,4,17,19,256,256,1,0,0));
+            q.offer(ScrcpyWire.keyboardReport(new byte[]{2,0,4,0,0,0,0,0}));q.take();
+            for(int i=0;i<256;i++)check(q.offer(ScrcpyWire.key(0,29,i,0)));
+            check(!q.offer(ScrcpyWire.key(1,29,0,0)));
+            bytes(q.take(),concat(ScrcpyWire.touch(1,4,17,19,256,256,0,0,0),
+                ScrcpyWire.key(1,29,0,0),ScrcpyWire.keyboardReport(new byte[8])));
+            check(q.offer(ScrcpyWire.requestClipboard()));bytes(q.take(),new byte[]{8,0});q.close();
+        });
+        test("Concurrent fingers, mouse and held game keys cancel independently",()->{
+            List<byte[]> sent=new ArrayList<>();TouchState t=new TouchState(sent::add);
+            t.down(0,1,1,1920,1080);t.down(4,3,3,1920,1080);
+            t.down(TouchState.MOUSE,7,8,1920,1080);
+            t.down(TouchState.KEY_BASE+29,500,600,1920,1080);
+            t.down(TouchState.KEY_BASE+29,500,600,1920,1080);
+            t.move(4,80,90);t.up(0);t.cancelFingers();equal(t.count(),2);
+            check(t.held(TouchState.MOUSE)&&t.held(TouchState.KEY_BASE+29));
+            bytes(sent.get(6),ScrcpyWire.touch(1,4,80,90,1920,1080,0,0,0));
+            t.release();equal(t.count(),0);equal(sent.size(),9);
+            equal(TouchState.pixel(100,1920),1919);equal(TouchState.pixel(50,1080),540);
+        });
+        test("Ten pointer ceiling and no orphan releases",()->{
+            List<byte[]> sent=new ArrayList<>();TouchState t=new TouchState(sent::add);
+            for(int i=0;i<12;i++)t.down(i,1,1,100,100);
+            t.up(11);t.move(11,2,2);equal(sent.size(),10);
+            t.release();equal(sent.size(),20);equal(t.count(),0);
+        });
+        test("Clipboard get, plain copy, paste, Korean reply and invalid lengths",()->{
+            bytes(ScrcpyWire.requestClipboard(),new byte[]{8,0});
+            byte[] copy=ScrcpyWire.setClipboard("한글 😀",false);
+            equal(copy[9],(byte)0);equal(ScrcpyWire.paste("한글 😀")[9],(byte)1);
+            equal(ScrcpyWire.clipboardReply(new DataInputStream(input(Arrays.copyOfRange(copy,10,copy.length)))),"한글 😀");
+            rejects(()->ScrcpyWire.clipboardReply(new DataInputStream(input(ByteBuffer.allocate(4).putInt(262145).array()))));
+            rejects(()->ScrcpyWire.clipboardReply(new DataInputStream(input(new byte[]{0,0,0,3,1}))));
+        });
         try(Peer peer=new Peer()){
             peer.adb.connect(3000);
             test("Synthetic USB peer authenticates then runs shell",()->{equal(peer.authSteps.get(),2);equal(peer.adb.shell("fixture"),"synthetic result");});
@@ -164,6 +245,26 @@ public final class CoreTests {
             test("Canceled transfer closes its stream and leaves the connection usable",()->{
                 rejects(()->new AdbSync(peer.adb).push(input(new byte[100000]),"/synthetic/canceled",0644,n->{throw new IOException("synthetic cancel");}));equal(peer.adb.shell("fixture"),"synthetic result");
             });
+            test("Stalled download holds only its own ACK; parallel controls work and all bytes resume",()->{
+                try(AdbConnection.Stream slow=peer.adb.open("slow:");
+                    AdbConnection.Stream control=peer.adb.open("echo:")){
+                    check(peer.watermark.await(5,TimeUnit.SECONDS));
+                    control.readTimeoutMs=3000;slow.readTimeoutMs=3000;
+                    control.write(utf("key up"));bytes(AdbWire.readFully(control,6),utf("key up"));
+                    equal(peer.slowPackets.get(),128);
+                    bytes(AdbWire.readFully(slow,Peer.LARGE.length),Peer.LARGE);
+                    equal(peer.slowPackets.get(),Peer.LARGE.length/4096);
+                }
+            });
+            test("Multiple uploads and downloads retain file boundaries across a failed item",()->{
+                AdbSync sync=new AdbSync(peer.adb);
+                for(int i=0;i<3;i++){
+                    byte[] file=new byte[40000+i*1234];new Random(i).nextBytes(file);
+                    sync.push(input(file),"/synthetic/"+i,0644,n->{});bytes(peer.uploaded,file);
+                    if(i==1)rejects(()->sync.pull("/error",new ByteArrayOutputStream(),n->{}));
+                    ByteArrayOutputStream out=new ByteArrayOutputStream();sync.pull("/valid",out,n->{});bytes(out.toByteArray(),Peer.FILE);
+                }
+            });
             test("USB transport closure wakes readers on open services",()->{
                 AdbConnection.Stream s=peer.adb.open("silent:");AtomicInteger result=new AtomicInteger(7);
                 Thread reader=new Thread(()->{try{result.set(s.read());}catch(IOException e){result.set(-2);}});reader.setDaemon(true);reader.start();
@@ -179,6 +280,9 @@ public final class CoreTests {
     /** Real AdbConnection/AdbSync code talks to this fragmented, ACK-driven phone simulator. */
     static final class Peer implements AutoCloseable {
         static final byte[] FILE=new byte[7007];static{new Random(8).nextBytes(FILE);}
+        static final byte[] LARGE=new byte[1024*1024];static{new Random(51).nextBytes(LARGE);}
+        final AtomicInteger slowPackets=new AtomicInteger();
+        final CountDownLatch watermark=new CountDownLatch(1);
         final PipedInputStream fromClient=new PipedInputStream(1024*1024),toClient=new PipedInputStream(1024*1024);
         final PipedOutputStream clientOut,serverOut;
         final AtomicInteger authSteps=new AtomicInteger(),maxWrite=new AtomicInteger();
@@ -197,7 +301,12 @@ public final class CoreTests {
             while(!closed){AdbWire.Packet p=AdbWire.read(fromClient);
                 if(p.command==AdbWire.CNXN)send(AdbWire.AUTH,1,0,new byte[20]);
                 else if(p.command==AdbWire.AUTH){int step=authSteps.incrementAndGet();if(step==1){equal(p.arg0,2);equal(p.data.length,256);send(AdbWire.AUTH,1,0,new byte[20]);}else{equal(p.arg0,3);send(AdbWire.CNXN,0x01000000,4096,AdbWire.utf8z("device::"));}}
-                else if(p.command==AdbWire.OPEN){String service=new String(p.data,0,p.data.length-1,StandardCharsets.UTF_8);if(service.equals("missing:")){send(AdbWire.CLSE,0,p.arg0,null);continue;}Channel c=new Channel(p.arg0,service);channels.put(p.arg0,c);send(AdbWire.OKAY,c.remote,c.local,null);if(service.startsWith("shell:")){c.enqueue(utf("synthetic result\n"));c.endAfter=true;c.emit();}}
+                else if(p.command==AdbWire.OPEN){String service=new String(p.data,0,p.data.length-1,StandardCharsets.UTF_8);if(service.equals("missing:")){send(AdbWire.CLSE,0,p.arg0,null);continue;}Channel c=new Channel(p.arg0,service);channels.put(p.arg0,c);send(AdbWire.OKAY,c.remote,c.local,null);if(service.startsWith("shell:")){c.enqueue(utf("synthetic result\n"));c.endAfter=true;c.emit();}
+                    if(service.equals("slow:")){
+                        for(int i=0;i<LARGE.length;i+=4096)c.pending.add(Arrays.copyOfRange(LARGE,i,i+4096));
+                        c.emit();
+                    }
+                }
                 else if(p.command==AdbWire.WRTE){Channel c=channels.get(p.arg0);check(c!=null);maxWrite.accumulateAndGet(p.data.length,Math::max);send(AdbWire.OKAY,c.remote,c.local,null);c.receive(p.data);}
                 else if(p.command==AdbWire.OKAY){Channel c=channels.get(p.arg0);if(c!=null){c.inFlight=false;c.emit();}}
                 else if(p.command==AdbWire.CLSE){Channel c=channels.remove(p.arg0);if(c!=null&&!c.ended)send(AdbWire.CLSE,c.remote,c.local,null);}
@@ -211,7 +320,14 @@ public final class CoreTests {
             final Queue<byte[]> pending=new ArrayDeque<>();byte[] buffer=new byte[0];final ByteArrayOutputStream file=new ByteArrayOutputStream();
             Channel(int id,String service){local=id;remote=id+100;this.service=service;}
             void enqueue(byte[] b){for(int i=0;i<b.length;i+=1000)pending.add(Arrays.copyOfRange(b,i,Math.min(i+1000,b.length)));}
-            void emit()throws IOException{if(inFlight||ended)return;if(!pending.isEmpty()){inFlight=true;send(AdbWire.WRTE,remote,local,pending.remove());}else if(endAfter){ended=true;send(AdbWire.CLSE,remote,local,null);}}
+            void emit()throws IOException{
+                if(inFlight||ended)return;
+                if(!pending.isEmpty()){
+                    inFlight=true;
+                    if(service.equals("slow:")&&slowPackets.incrementAndGet()==128)watermark.countDown();
+                    send(AdbWire.WRTE,remote,local,pending.remove());
+                }else if(endAfter){ended=true;send(AdbWire.CLSE,remote,local,null);}
+            }
             void receive(byte[] data)throws IOException{
                 if(service.equals("echo:")){enqueue(data);emit();return;}
                 check(service.equals("sync:"));buffer=concat(buffer,data);

@@ -51,7 +51,7 @@ public final class AdbConnection implements Closeable {
                     }
                     if (p.command == AdbWire.OKAY) stream.okay(p.arg0);
                     else if (p.command == AdbWire.WRTE) {
-                        stream.received(p.data); send(AdbWire.OKAY, p.arg1, p.arg0, null);
+                        if(stream.received(p.data)) send(AdbWire.OKAY, p.arg1, p.arg0, null);
                     } else if (p.command == AdbWire.CLSE) {
                         streams.remove(p.arg1); stream.ended(); send(AdbWire.CLSE, p.arg1, p.arg0, null);
                     } else throw new IOException("알 수 없는 ADB 명령");
@@ -93,15 +93,21 @@ public final class AdbConnection implements Closeable {
     public final class Stream extends InputStream {
         private final int id;
         private int remoteId;
-        private boolean ready, credit, ended;
+        private boolean ready, credit, ended, ackPending;
+        // With the negotiated stop-and-wait ADB protocol, holding just this stream's
+        // ACK bounds its backlog without ever blocking the shared USB reader.
+        private static final int HIGH_WATER=512*1024, LOW_WATER=128*1024;
         private final ArrayDeque<byte[]> chunks = new ArrayDeque<>();
         private int queued, offset;
         public volatile long readTimeoutMs;
         Stream(int id) { this.id=id; }
         synchronized void okay(int remote) { remoteId=remote; ready=true; credit=true; notifyAll(); }
-        synchronized void received(byte[] data) throws IOException {
-            if (queued + data.length > 8*1024*1024) throw new IOException("기기가 영상을 처리하지 못했습니다. 낮은 해상도로 다시 연결하세요");
+        synchronized boolean received(byte[] data) throws IOException {
+            if(ended)return false;
+            if(ackPending||queued + data.length > 8*1024*1024) throw new IOException("ADB 스트림 수신 한도 초과");
             if (data.length>0) { chunks.add(data); queued += data.length; } notifyAll();
+            ackPending=queued>=HIGH_WATER;
+            return !ackPending;
         }
         synchronized void ended() { ended=true; notifyAll(); }
         synchronized void awaitReady(long timeout) throws IOException {
@@ -135,7 +141,12 @@ public final class AdbConnection implements Closeable {
             }
             if (chunks.isEmpty()) { if (failure!=null) throw failure; return -1; }
             byte[] chunk=chunks.peek(); int n=Math.min(length,chunk.length-offset); System.arraycopy(chunk,offset,b,off,n);
-            offset+=n; queued-=n; if(offset==chunk.length) { chunks.remove(); offset=0; } return n;
+            offset+=n; queued-=n; if(offset==chunk.length) { chunks.remove(); offset=0; }
+            if(ackPending&&queued<=LOW_WATER&&!ended&&!closed) {
+                ackPending=false;
+                send(AdbWire.OKAY,id,remoteId,null);
+            }
+            return n;
         }
         @Override public void close() {
             int remote;

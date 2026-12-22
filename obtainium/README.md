@@ -11,7 +11,7 @@ Obtainium을 설치한 태블릿에서 위 링크를 열고 앱 추가를 확인
 - ZIP 포함: 끄기 (`includeZips=false`)
 - APK 이름 필터: `^DeXTablet-.*\.apk$`
 
-Windows ZIP과 소스 ZIP은 Android 업데이트 후보에서 제외합니다. 새 릴리스에는 APK 한 개만 첨부하며 버전 코드와 동일한 서명 인증서를 유지해야 합니다. 0.2.1은 versionCode 3이고 이전 0.2.0은 2입니다.
+Windows ZIP과 소스 ZIP은 Android 업데이트 후보에서 제외합니다. 0.5.0 개발판은 APK 한 개를 첨부합니다. 0.2.1과 서명 인증서가 같고 versionCode는 3에서 4로 올라갑니다. 0.5.0이 보이지 않으면 개발판 포함 설정과 저장소 URL을 확인한 후 다시 새로고침하세요.
 
 Obtainium의 업데이트 확인 후 설치를 진행하세요. 설치 확인이나 자동 설치 여부는 태블릿의 Android 권한과 Obtainium 설정에 따릅니다. 실제 태블릿에서의 업데이트 설치는 아직 검증하지 않았습니다.
 

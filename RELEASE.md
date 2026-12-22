@@ -1,8 +1,8 @@
-# DeX Tablet 0.5.0 개발판
+# DeX Tablet 0.5.0 일반 릴리스
 
 [GitHub 릴리스](https://github.com/ssfssd/dex-tablet/releases/tag/v0.5.0) · [Obtainium 추가와 업데이트](obtainium/README.md) · [기능별 사용법](README.md)
 
-Android 앱 `dev.dextablet`의 versionCode를 3에서 4로 올렸습니다. 0.2.1에 사용한 개발용 서명 인증서를 유지했습니다. Obtainium에 기존 저장소를 등록했다면 **개발판 포함**을 켜고 업데이트를 확인하세요.
+Android 앱 `dev.dextablet`의 versionCode를 3에서 4로 올렸습니다. 0.2.1에 사용한 개발용 서명 인증서를 유지했습니다. Obtainium에 기존 저장소를 등록했다면 **업데이트 확인**을 누르세요. 개발판을 제외해도 0.5.0을 받을 수 있습니다.
 
 | 첨부 파일 | 용도 |
 | --- | --- |

@@ -24,7 +24,8 @@ public final class DexSession implements Closeable {
         public int width=1920,height=1280,dpi=240;
         public int fps=60,bitRate=8000000;
         public String decoder;
-        public boolean overlay,audio=true,hid=true,lowLatency=true;
+        public boolean overlay,audio=true,hid=true,lowLatency=true,flex;
+        public int edgeLimit;
     }
     private final Context context;
     private final UsbDevice target;
@@ -39,6 +40,7 @@ public final class DexSession implements Closeable {
     private final AtomicBoolean finishing=new AtomicBoolean();
     private final AtomicBoolean fileBusy=new AtomicBoolean();
     private volatile Closeable fileResource;
+    private volatile AdbSync fileSync;
     private volatile AdbConnection adb;
     private volatile UsbTransport usb;
     private volatile AdbConnection.Stream server,video,audio,control;
@@ -96,6 +98,7 @@ public final class DexSession implements Closeable {
                 +" send_device_meta=false send_dummy_byte=false clipboard_autosync=false power_on=false"
                 +" cleanup=true vd_destroy_content=false display_ime_policy=local";
         options+=config.overlay?" display_id="+displayId:" new_display="+config.width+"x"+config.height+"/"+config.dpi;
+        if(config.flex&&!config.overlay)options+=" flex_display=true";
         listener.status("DeX 화면을 시작하고 있습니다");
         server=adb.open("shell:"+baseCommand()+options);
         readServerLog();
@@ -120,11 +123,13 @@ public final class DexSession implements Closeable {
             } else if(previousWindowMode<0) listener.warning("이 펌웨어의 창 관리 설정을 확인하지 못했습니다. 앱 창 동작을 확인하세요");
         }
         check();
+        control.observeControl(stats);
         if(config.hid) control.write(ScrcpyWire.createKeyboard(HidKeyboard.DESCRIPTOR));
         Thread sender=new Thread(()->{
             try {
                 byte[] batch;
-                while((batch=controls.take())!=null&&!stopping.get())control.write(batch);
+                SessionStats.Writer writer=control::write;
+                while((batch=controls.take())!=null&&!stopping.get())stats.write(batch,writer);
             } catch(InterruptedException e){Thread.currentThread().interrupt();}
             catch(IOException e){if(!stopping.get())fail(e);}
         },"dex-controls");
@@ -215,6 +220,10 @@ public final class DexSession implements Closeable {
         if(visible&&changed)send(new byte[]{17});
     }
     public String performance(){return stats.snapshot(controls);}
+    public boolean overloaded(AdaptiveQuality monitor,long now){
+        return monitor.sample(now,stats.received.get(),stats.rendered.get(),stats.skipped.get(),
+                stats.decodeDelayNanos(),Math.max(stats.usbDelayNanos(),stats.ackDelayNanos()));
+    }
     public String diagnosticReport(){
         String version="unknown";
         try{version=context.getPackageManager().getPackageInfo(context.getPackageName(),0).versionName;}
@@ -224,23 +233,24 @@ public final class DexSession implements Closeable {
                 +"\nDecoder: "+config.decoder+"\nMaximum FPS: "+config.fps+"\nBitrate: "+config.bitRate
                 +"\nLow latency: "+config.lowLatency+"\n"+performance()+"\nResult: "+endReason+"\n\n"+diagnostics;}
     }
-    public void transferUpload(InputStream input,String name,AdbSync.Progress progress,java.util.function.Consumer<String> complete) {
+    public void transferUpload(InputStream input,String name,TransferPlan plan,AdbSync.Progress progress,java.util.function.Consumer<String> complete) {
         if(!beginFile(input)){complete.accept(null);return;}
         Runnable task=()->{
             String destination=null,finishedPath=null;
             try(InputStream stream=input) {
-                check(); String safe=(name==null?"file":name).replaceAll("[\\\\/\\p{Cntrl}]","_"); if(safe.isEmpty()) safe="file";
+                checkTransfer(plan); String safe=(name==null?"file":name).replaceAll("[\\\\/\\p{Cntrl}]","_"); if(safe.isEmpty()) safe="file";
                 if(safe.length()>100) safe=safe.substring(safe.length()-100);
                 String dir="/sdcard/Download/DeXTablet";
                 String result=adb.shell("mkdir -p "+AdbWire.quote(dir)+" && echo DEXTABLET_OK");
                 if(!result.endsWith("DEXTABLET_OK")) throw new IOException("갤럭시 다운로드 폴더를 만들 수 없습니다");
                 destination=dir+"/"+UUID.randomUUID()+"_"+safe;
-                new AdbSync(adb).push(stream,destination,0644,n->{check();progress.bytes(n);});finishedPath=destination;
+                fileSync=new AdbSync(adb);checkTransfer(plan);
+                fileSync.push(stream,destination,0644,n->{checkTransfer(plan);progress.bytes(n);});finishedPath=destination;
             } catch(Exception e) {
                 finishedPath=null;
-                if(!stopping.get())listener.warning("파일 보내기 실패: "+e.getMessage());
+                if(!stopping.get()&&!plan.cancelled())listener.warning("파일 보내기 실패: "+e.getMessage());
                 if(destination!=null&&adb!=null&&!adb.isClosed())try{adb.shell("rm -f "+AdbWire.quote(destination));}catch(IOException ignored){}
-            } finally {fileResource=null;fileBusy.set(false);}
+            } finally {fileSync=null;fileResource=null;fileBusy.set(false);}
             if(finishedPath!=null)send(ScrcpyWire.scanFile(finishedPath));complete.accept(finishedPath);
         };
         try{commands.execute(task);}catch(RejectedExecutionException e){closeFileResource();fileBusy.set(false);complete.accept(null);}
@@ -250,12 +260,15 @@ public final class DexSession implements Closeable {
         catch(Exception e) { if(!stopping.get())listener.warning("파일 목록 읽기 실패: "+e.getMessage()); callback.accept(null); }});}
         catch(RejectedExecutionException e){callback.accept(null);}
     }
-    public void transferDownload(String path,OutputStream output,AdbSync.Progress progress,java.util.function.Consumer<Boolean> complete) {
+    public void transferDownload(String path,OutputStream output,TransferPlan plan,AdbSync.Progress progress,java.util.function.Consumer<Boolean> complete) {
         if(!beginFile(output)){complete.accept(false);return;}
         Runnable task=()->{boolean success=false;
-            try(OutputStream out=output){check();new AdbSync(adb).pull(path,out,n->{check();progress.bytes(n);});out.flush();success=true;}
-            catch(Exception e){success=false;if(!stopping.get())listener.warning("파일 받기 실패: "+e.getMessage());}
-            finally{fileResource=null;fileBusy.set(false);}
+            try(OutputStream out=output){
+                fileSync=new AdbSync(adb);checkTransfer(plan);
+                fileSync.pull(path,out,n->{checkTransfer(plan);progress.bytes(n);});out.flush();success=true;
+            }
+            catch(Exception e){success=false;if(!stopping.get()&&!plan.cancelled())listener.warning("파일 받기 실패: "+e.getMessage());}
+            finally{fileSync=null;fileResource=null;fileBusy.set(false);}
             complete.accept(success);
         };
         try{commands.execute(task);}catch(RejectedExecutionException e){closeFileResource();fileBusy.set(false);complete.accept(false);}
@@ -263,6 +276,19 @@ public final class DexSession implements Closeable {
     private boolean beginFile(Closeable resource){
         if(!isReady()||!fileBusy.compareAndSet(false,true)){try{resource.close();}catch(IOException ignored){}listener.warning("현재 파일 전송이 끝난 뒤 다시 시도하세요");return false;}
         fileResource=resource;return true;
+    }
+    private void checkTransfer(TransferPlan plan)throws IOException{
+        check();if(plan.cancelled())throw new InterruptedIOException("파일 전송 취소");
+    }
+    public void cancelTransfer(){
+        AdbSync sync=fileSync;
+        Closeable resource=fileResource;
+        if(sync==null&&resource==null)return;
+        Thread closer=new Thread(()->{
+            if(sync!=null)sync.cancel();
+            if(resource!=null)try{resource.close();}catch(IOException ignored){}
+        },"dex-cancel-file");
+        closer.setDaemon(true);closer.start();
     }
     private void closeFileResource(){Closeable f=fileResource;if(f!=null)try{f.close();}catch(IOException ignored){}}
     private void fail(Exception error) {

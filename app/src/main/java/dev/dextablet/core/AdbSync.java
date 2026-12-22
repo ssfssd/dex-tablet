@@ -8,6 +8,16 @@ import java.util.*;
 /** Only user-selected files are transferred. Paths are not shell interpolated. */
 public final class AdbSync {
     private final AdbConnection adb;
+    private volatile AdbConnection.Stream transfer;
+    private volatile boolean cancelled;
+    public void cancel(){
+        cancelled=true;
+        AdbConnection.Stream active=transfer;
+        if(active!=null)active.close();
+    }
+    private void checkCancelled()throws IOException{
+        if(cancelled)throw new InterruptedIOException("파일 전송 취소");
+    }
     public interface Progress { void bytes(long n) throws IOException; }
     public AdbSync(AdbConnection adb) { this.adb=adb; }
     private static byte[] message(String command, byte[] data) {
@@ -20,32 +30,39 @@ public final class AdbSync {
         return new IOException("파일 전송 실패: "+new String(AdbWire.readFully(stream,length),StandardCharsets.UTF_8));
     }
     public void push(InputStream input,String path,int mode,Progress progress) throws IOException {
+        checkCancelled();
         try(AdbConnection.Stream s=adb.open("sync:")) {
+            transfer=s;checkCancelled();
             s.readTimeoutMs=15000;
             s.write(message("SEND",(path+","+mode).getBytes(StandardCharsets.UTF_8)));
             byte[] b=new byte[32*1024]; int n; long total=0;
             while((n=input.read(b))>=0) {
+                checkCancelled();
                 if(n==0) continue;
                 s.write(message("DATA",Arrays.copyOf(b,n))); total+=n; progress.bytes(total);
             }
             ByteBuffer done=ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN);
+            checkCancelled();
             done.putInt(AdbWire.command("DONE")).putInt((int)(System.currentTimeMillis()/1000)); s.write(done.array());
             ByteBuffer h=header(s); int id=h.getInt(), length=h.getInt();
             if(id==AdbWire.command("FAIL")) throw failure(s,length);
             if(id!=AdbWire.OKAY || length!=0) throw new IOException("파일 저장 확인 실패");
-        }
+        }finally{transfer=null;}
     }
     public void pull(String path,OutputStream output,Progress progress) throws IOException {
+        checkCancelled();
         try(AdbConnection.Stream s=adb.open("sync:")) {
+            transfer=s;checkCancelled();
             s.readTimeoutMs=15000; s.write(message("RECV",path.getBytes(StandardCharsets.UTF_8))); long total=0;
             while(true) {
+                checkCancelled();
                 ByteBuffer h=header(s); int id=h.getInt(),length=h.getInt();
                 if(id==AdbWire.command("DONE")) return;
                 if(id==AdbWire.command("FAIL")) throw failure(s,length);
                 if(id!=AdbWire.command("DATA") || length<0 || length>65536) throw new IOException("파일 패킷 오류");
                 output.write(AdbWire.readFully(s,length)); total+=length; progress.bytes(total);
             }
-        }
+        }finally{transfer=null;}
     }
     public static final class Entry {
         public final String name; public final boolean directory; public final long size;

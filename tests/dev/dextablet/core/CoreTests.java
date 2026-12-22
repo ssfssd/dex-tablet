@@ -32,6 +32,148 @@ public final class CoreTests {
     static byte[] dent(String name,int mode,int size){byte[] b=utf(name);return ByteBuffer.allocate(20+b.length).order(ByteOrder.LITTLE_ENDIAN).putInt(AdbWire.command("DENT")).putInt(mode).putInt(size).putInt(0).putInt(b.length).put(b).array();}
 
     public static void main(String[] args)throws Exception{
+        test("A lone control packet exposes slow or missing ADB acknowledgements without a second input",()->{
+            AtomicLong now=new AtomicLong(1000000000L);
+            SessionStats stats=new SessionStats(now::get);
+            AdbConnection adb=dummy();AdbConnection.Stream c=adb.new Stream(11);
+            c.observeControl(stats);c.okay(17);
+            equal(stats.ackDelayNanos(),-1L);
+            stats.write(ScrcpyWire.key(0,29,0,0),c::write);
+            now.addAndGet(151000000);
+            equal(stats.ackDelayNanos(),151000000L);equal(stats.usbDelayNanos(),0L);
+            c.okay(17);now.addAndGet(1000000);equal(stats.ackDelayNanos(),151000000L);
+            check(stats.snapshot(new ControlQueue()).contains("응답 151.0"));
+            now.addAndGet(3500000000L);equal(stats.ackDelayNanos(),-1L);
+            c.close();adb.close();
+        });
+        test("Downloads retain choices across folders and retry only failed or unfinished jobs",()->{
+            TransferPlan.Selection files=new TransferPlan.Selection();
+            files.choose("/a/report.pdf",true);files.choose("/b/report.pdf",true);files.choose("/a/remove",true);
+            files.choose("/a/remove",false);check(files.contains("/a/report.pdf"));
+            files.choose("/b/report.pdf",true);files.choose("/c/file",true);files.choose("/d/file",true);
+            equal(files.paths(),Arrays.asList("/a/report.pdf","/b/report.pdf","/c/file","/d/file"));
+            TransferPlan jobs=new TransferPlan(files.paths().size());
+            equal(jobs.take(),0);jobs.finish(true);
+            equal(jobs.take(),1);jobs.finish(false);
+            equal(jobs.take(),2);jobs.cancel();jobs.finish(false);equal(jobs.take(),-1);
+            equal(jobs.success(),1);check(jobs.cancelled());
+            equal(jobs.retryIndices(),Arrays.asList(1,2,3));
+            TransferPlan next=jobs.retry();equal(next.total(),3);equal(next.take(),1);next.finish(true);
+            equal(next.take(),2);next.finish(true);equal(next.take(),3);next.finish(true);
+            equal(next.take(),-1);check(next.retryIndices().isEmpty());equal(next.success(),3);
+            files.clear();check(files.paths().isEmpty());
+        });
+        test("Quick start never guesses an unknown phone or overrides manual stop",()->{
+            QuickStart q=new QuickStart();
+            q.attached("usb1");
+            check(!q.consume("usb1",null,true));
+            check(!q.consume("usb1","known",true));
+            q.attached("usb1");check(!q.consume("usb2","known",true));
+            check(!q.consume("usb1","known",false));
+            q.attached("usb1");check(q.consume("usb1","known",true));
+            check(!q.consume("usb1","known",true));
+            q.attached("usb1");q.cancel();check(!q.consume("usb1","known",true));
+        });
+        test("WASD diagonals share one pointer, mouse look moves independently and loss of focus releases both",()->{
+            ArrayList<byte[]> events=new ArrayList<>();
+            TouchState t=new TouchState(events::add);GamePad g=new GamePad(t);
+            GameProfiles.Profile p=new GameProfiles().current();
+            check(!g.key(51,true,p,1920,1080));
+            p.stick=p.look=true;p.anchorX=p.anchorY=5000;
+            check(g.key(51,true,p,1920,1080));equal(t.count(),1);
+            equal(events.size(),2);equal(ByteBuffer.wrap(events.get(1)).getInt(14),432);
+            g.key(32,true,p,1920,1080);equal(t.count(),1);
+            ByteBuffer diagonal=ByteBuffer.wrap(events.get(2));
+            check(diagonal.getInt(10)>960&&diagonal.getInt(14)<540);
+            equal(Math.round(Math.hypot(diagonal.getInt(10)-960,diagonal.getInt(14)-540)),107L);
+            g.look(11,-26,p,1920,1080);equal(t.count(),2);
+            int last=events.size();g.look(7000,2000,p,1920,1080);check(events.size()>last);
+            for(byte[] m:events){ByteBuffer b=ByteBuffer.wrap(m);check(b.getInt(10)>=0&&b.getInt(10)<1920&&b.getInt(14)>=0&&b.getInt(14)<1080);}
+            g.stopLook();equal(t.count(),1);g.key(32,false,p,1920,1080);g.key(51,false,p,1920,1080);equal(t.count(),0);
+            g.key(29,true,p,1920,1080);g.look(2,2,p,1920,1080);g.release();equal(t.count(),0);
+            check(!g.key(45,true,p,1920,1080));
+        });
+        test("Saved game coordinates round trip every pixel and import 0.5.0 percent bindings",()->{
+            for(int extent:new int[]{1080,1920,2560,3200,4096,8192})for(int x=0;x<extent;x++)
+                equal(GameProfiles.pixel(GameProfiles.unit(x,extent),extent),x);
+            GameProfiles games=GameProfiles.read(null,new HashSet<>(Arrays.asList("29,61,88","bad","0,4,2","30,101,50")),false);
+            check(Arrays.equals(games.current().mapping.get(29),new int[]{6100,8800}));
+            equal(games.current().mapping.size(),1);check(!games.current().mouseTouch);
+            games.create("액션, 게임");games.current().mapping.put(29,new int[]{6133,8877});
+            games.current().stick=true;games.current().look=true;games.current().radius=11;games.current().sensitivity=130;
+            games.current().anchorX=1700;games.current().lookY=4350;
+            rejects(()->games.create("액션, 게임"));rejects(()->games.create("  "));
+            GameProfiles restored=GameProfiles.read(games.encode(),Collections.emptySet(),true);
+            equal(restored.name(),"액션, 게임");equal(restored.current().mapping.get(29)[1],8877);
+            check(restored.current().stick&&restored.current().look);
+            equal(restored.current().radius,11);equal(restored.current().sensitivity,130);
+            equal(restored.current().anchorX,1700);equal(restored.current().lookY,4350);
+            restored.select(0);equal(restored.current().mapping.get(29)[0],6100);
+            restored.select(1);restored.deleteCurrent();equal(restored.names().length,1);
+            rejects(restored::deleteCurrent);
+        });
+        test("Adaptive quality ignores idle screens and short spikes, requires sustained active strain",()->{
+            AdaptiveQuality a=new AdaptiveQuality();
+            check(!a.sample(1000,0,0,0,0,0));
+            for(int i=2;i<=25;i++)check(!a.sample(i*1000L,i,i,0,150000000,100000000));
+            for(int i=1;i<=4;i++)check(!a.sample(25000+i*1000,25+i*60,25+i*30,i*30,0,0));
+            check(!a.sample(30000,325,205,120,0,0));
+            for(int i=1;i<=5;i++)equal(a.sample(30000+i*1000,325+i*60,205+i*30,120+i*30,0,0),i==5);
+            check(!a.sample(39000,925,505,420,0,0));
+            equal(AdaptiveQuality.nextEdge(1920),1600);
+            equal(AdaptiveQuality.nextEdge(1280),960);
+            equal(AdaptiveQuality.nextEdge(640),640);
+            equal(AdaptiveQuality.lowerRate(12000000),8400000);
+            equal(AdaptiveQuality.lowerRate(1000000),1000000);
+        });
+        test("Control transport delay and decoder turnaround are measured separately from queue wait",()->{
+            AtomicLong time=new AtomicLong(1000000000L);
+            SessionStats stats=new SessionStats(time::get);
+            ControlQueue q=new ControlQueue();
+            q.offer(ScrcpyWire.key(0,29,0,0));
+            stats.write(q.take(),data->{
+                time.addAndGet(153000000L);
+                check(stats.snapshot(q).contains("153.0"));
+                equal(q.depth(),0);
+            });
+            stats.submitted(101);time.addAndGet(13000000);stats.submitted(103);
+            time.addAndGet(2000000L);stats.decoded(101);stats.decoded(103);
+            check(stats.snapshot(q).contains("USB 153.0"));check(stats.snapshot(q).contains("디코딩 15.0"));
+            stats.submitted(103);stats.resetDecoder();stats.decoded(103);
+            time.addAndGet(4500000000L);
+            check(!stats.snapshot(q).contains("153.0"));check(!stats.snapshot(q).contains("15.0"));
+        });
+        test("Game and office presets, rotation and resize respect decoder limits",()->{
+            DisplayProfile.DecoderSupport all=(w,h,f)->"hw";
+            DisplayProfile game=DisplayProfile.choose(3000,2000,6,all);
+            equal(game.fps,120);equal(game.bitRate,16000000);
+            DisplayProfile office=DisplayProfile.choose(3000,2000,5,all);
+            equal(office.fps,60);equal(office.bitRate,8000000);
+            int[] size=DisplayProfile.fit(1600,2560,1920,60,"hw",all);
+            equal(size[0],1200);equal(size[1],1920);
+            equal(DisplayProfile.fit(1600,2560,1920,60,"hw",(w,h,f)->"other"),null);
+            int[] smaller=DisplayProfile.fit(1920,1200,1920,60,"hw",(w,h,f)->w<=1280?"hw":null);
+            equal(smaller[0],1280);equal(smaller[1],800);
+            bytes(ScrcpyWire.resize(1920,1200),new byte[]{21,7,(byte)128,4,(byte)176});
+            rejects(()->ScrcpyWire.resize(-1,1200));
+        });
+        test("Automatic and smooth profiles prefer available 60 FPS while sharp keeps resolution",()->{
+            DisplayProfile.DecoderSupport support=(w,h,fps)->fps<=30||w<=1600&&fps<=60?"codec":null;
+            for(int mode:new int[]{0,4,6}){
+                DisplayProfile d=DisplayProfile.choose(2560,1600,mode,support);
+                equal(d.width,1600);equal(d.fps,60);
+            }
+            equal(DisplayProfile.choose(2560,1600,1,support).width,2560);
+            equal(DisplayProfile.choose(2560,1600,1,support).fps,30);
+        });
+        test("A flickering first frame does not grant unlimited reconnects",()->{
+            ReconnectPolicy retry=new ReconnectPolicy();
+            retry.displayed("phone",true);
+            for(int i=0;i<3;i++){check(retry.beginAttempt());retry.displayed("phone",true);}
+            check(!retry.beginAttempt());
+            retry.displayed("phone",true);check(retry.beginAttempt());retry.stable("other");
+            equal(retry.delayMs(),2000);retry.stable("phone");equal(retry.delayMs(),1000);
+        });
         test("ADB round trip and fragmented reads",()->{
             byte[] data=new byte[32123];new Random(1).nextBytes(data);
             byte[] encoded=packet(new AdbWire.Packet(AdbWire.WRTE,17,23,data));
@@ -245,6 +387,18 @@ public final class CoreTests {
             test("Canceled transfer closes its stream and leaves the connection usable",()->{
                 rejects(()->new AdbSync(peer.adb).push(input(new byte[100000]),"/synthetic/canceled",0644,n->{throw new IOException("synthetic cancel");}));equal(peer.adb.shell("fixture"),"synthetic result");
             });
+            test("Cancel a blocked file read without closing ADB or losing the next file",()->{
+                AdbSync transfer=new AdbSync(peer.adb);
+                CompletableFuture<Boolean> read=CompletableFuture.supplyAsync(()->{
+                    try{transfer.pull("/blocked",new ByteArrayOutputStream(),n->{});return false;}
+                    catch(IOException cancelled){return true;}
+                });
+                check(peer.blocked.await(2,TimeUnit.SECONDS));
+                transfer.cancel();check(read.get(2,TimeUnit.SECONDS));
+                ByteArrayOutputStream out=new ByteArrayOutputStream();
+                new AdbSync(peer.adb).pull("/valid",out,n->{});bytes(out.toByteArray(),Peer.FILE);
+                equal(peer.adb.shell("fixture"),"synthetic result");
+            });
             test("Stalled download holds only its own ACK; parallel controls work and all bytes resume",()->{
                 try(AdbConnection.Stream slow=peer.adb.open("slow:");
                     AdbConnection.Stream control=peer.adb.open("echo:")){
@@ -283,6 +437,7 @@ public final class CoreTests {
         static final byte[] LARGE=new byte[1024*1024];static{new Random(51).nextBytes(LARGE);}
         final AtomicInteger slowPackets=new AtomicInteger();
         final CountDownLatch watermark=new CountDownLatch(1);
+        final CountDownLatch blocked=new CountDownLatch(1);
         final PipedInputStream fromClient=new PipedInputStream(1024*1024),toClient=new PipedInputStream(1024*1024);
         final PipedOutputStream clientOut,serverOut;
         final AtomicInteger authSteps=new AtomicInteger(),maxWrite=new AtomicInteger();
@@ -337,6 +492,7 @@ public final class CoreTests {
                     else if(done){uploaded=file.toByteArray();enqueue(sync("OKAY",new byte[0]));}
                     else if(id==AdbWire.command("RECV")){
                         String path=new String(body,StandardCharsets.UTF_8);
+                        if(path.equals("/blocked")){blocked.countDown();return;}
                         if(path.equals("/error"))enqueue(sync("FAIL",utf("synthetic denial")));
                         else if(path.equals("/oversized"))enqueue(ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putInt(AdbWire.command("DATA")).putInt(65537).array());
                         else enqueue(concat(sync("DATA",FILE),sync("DONE",new byte[0])));

@@ -23,25 +23,50 @@ public final class DisplayProfile {
         if(decoder==null)throw new IllegalArgumentException("지원하지 않는 해상도와 FPS 조합입니다. FPS 또는 해상도를 낮춰 보세요");
         return new DisplayProfile(width,height,dpi,fps,mbps,decoder);
     }
-    /** quality: 0 = automatic, 1 = sharp, 2 = lighter connection. */
+    // Preserve persisted values 0..3 from 0.5.0.
+    public static final int AUTO=0, SHARP=1, LIGHT=2, CUSTOM=3, SMOOTH=4, OFFICE=5, GAME=6;
     public static DisplayProfile choose(int viewWidth,int viewHeight,int quality,DecoderSupport support) {
-        if(viewWidth<=0||viewHeight<=0)throw new IllegalArgumentException("태블릿 화면 크기를 아직 확인하지 못했습니다");
-        int requested=quality==1?2560:quality==2?1280:1920;
-        double scale=Math.min(1d,(double)requested/Math.max(viewWidth,viewHeight));
-        int initialLong=Math.max(16,(int)(Math.max(viewWidth,viewHeight)*scale)/16*16);
-        int[] candidates={initialLong,1920,1600,1280,960,640};
+        int requested=quality==SHARP?2560:quality==LIGHT?1280:1920;
+        int[] rates=quality==LIGHT?new int[]{30}:quality==GAME?new int[]{120,90,60,30}
+                :quality==SMOOTH?new int[]{90,60,30}:new int[]{60,30};
+        boolean fluid=quality==AUTO||quality==SMOOTH||quality==GAME;
+        DisplayProfile p=best(viewWidth,viewHeight,requested,rates,fluid,support);
+        if(quality==OFFICE||quality==GAME){
+            int mbps=quality==OFFICE?8:p.fps>60?16:10;
+            return new DisplayProfile(p.width,p.height,p.dpi,p.fps,mbps,p.decoder);
+        }
+        return p;
+    }
+    /** Reuse the session's selected decoder. A resize cannot change codec or rate. */
+    public static int[] fit(int width,int height,int edge,int fps,String decoder,DecoderSupport support){
+        if(width<240||height<240||edge<240||decoder==null)return null;
+        try{
+            DisplayProfile p=best(width,height,edge,new int[]{fps},false,
+                (w,h,f)->decoder.equals(support.decoder(w,h,f))?decoder:null);
+            return new int[]{p.width,p.height};
+        }catch(IllegalArgumentException unsupported){return null;}
+    }
+    private static DisplayProfile best(int vw,int vh,int limit,int[] rates,boolean fluid,DecoderSupport support){
+        if(vw<=0||vh<=0)throw new IllegalArgumentException("태블릿 화면 크기를 아직 확인하지 못했습니다");
+        int max=Math.max(vw,vh),start=Math.min(limit,max)/16*16;
+        int[] edges={start,3200,2560,2240,1920,1600,1280,960,640};
+        DisplayProfile best=null;
         int previous=Integer.MAX_VALUE;
-        for(int edge:candidates) {
-            if(edge>initialLong||edge>=previous)continue;previous=edge;
-            double s=(double)edge/Math.max(viewWidth,viewHeight);
-            int w=Math.max(16,(int)(viewWidth*s)/16*16),h=Math.max(16,(int)(viewHeight*s)/16*16);
+        for(int edge:edges){
+            if(edge>start||edge>=previous)continue;
+            previous=edge;
+            int w=(int)((long)vw*edge/max)/16*16,h=(int)((long)vh*edge/max)/16*16;
             if(Math.min(w,h)<240)continue;
-            int[] rates=quality==2?new int[]{30}:new int[]{60,30};
-            for(int fps:rates) {
+            for(int fps:rates){
+                if(best!=null&&fps<=best.fps)break;
                 String decoder=support.decoder(w,h,fps);
-                if(decoder!=null)return new DisplayProfile(w,h,fps,decoder);
+                if(decoder==null)continue;
+                best=new DisplayProfile(w,h,fps,decoder);
+                if(!fluid||fps==rates[0])return best;
+                break;
             }
         }
+        if(best!=null)return best;
         throw new IllegalArgumentException("사용 가능한 H.264 디코더/화면 구성을 찾지 못했습니다. 다른 태블릿이 필요할 수 있습니다");
     }
 }

@@ -1,6 +1,6 @@
 # 프로토콜과 의존성 출처
 
-2026-10-29 확인. 아래 자료는 구현 근거이며 이 프로젝트의 실기기 검증 결과를 뜻하지 않습니다.
+2026-10-29 최초 확인. 0.6.0의 가상화면 크기 조절, USB 연결과 마우스 캡처 자료는 2026-12-22에 확인했습니다. 실기기 검증 범위는 [검증 기록](VALIDATION.md)에 별도로 적었습니다.
 
 | 항목 | 출처 |
 |---|---|
@@ -8,6 +8,11 @@
 | 포함 바이너리 | https://github.com/Genymobile/scrcpy/releases/download/v4.1/scrcpy-server-v4.1 |
 | 미디어 헤더 | https://github.com/Genymobile/scrcpy/blob/v4.1/server/src/main/java/com/genymobile/scrcpy/device/Streamer.java |
 | 제어 메시지 | https://github.com/Genymobile/scrcpy/blob/v4.1/server/src/main/java/com/genymobile/scrcpy/control/ControlMessageReader.java |
+| 가상화면 크기 변경 옵션 | https://github.com/Genymobile/scrcpy/blob/v4.1/server/src/main/java/com/genymobile/scrcpy/Options.java |
+| 가상화면 크기 변경 메시지 | https://github.com/Genymobile/scrcpy/blob/v4.1/server/src/main/java/com/genymobile/scrcpy/control/ControlMessage.java |
+| 가상화면 크기 재설정 | https://github.com/Genymobile/scrcpy/blob/v4.1/server/src/main/java/com/genymobile/scrcpy/video/NewDisplayCapture.java |
+| Android USB 연결 알림과 권한 | https://developer.android.com/develop/connectivity/usb/host |
+| Android 포인터 캡처 | https://developer.android.com/develop/ui/views/touch-and-input/gestures/movement |
 | 키보드 보고서 참고 | https://github.com/Genymobile/scrcpy/blob/v4.1/app/src/hid/hid_keyboard.c |
 | PCM 구성 | https://github.com/Genymobile/scrcpy/blob/v4.1/server/src/main/java/com/genymobile/scrcpy/audio/AudioConfig.java |
 | ADB 프로토콜 | https://android.googlesource.com/platform/packages/modules/adb/+/refs/heads/main/protocol.txt |

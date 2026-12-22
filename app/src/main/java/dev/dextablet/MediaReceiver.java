@@ -36,6 +36,7 @@ public final class MediaReceiver implements Closeable {
                 ScrcpyWire.Frame frame=ScrcpyWire.frame(stream);
                 if(frame.session) {
                     if(decoder!=null) { decoder.close();decoder=null; }
+                    stats.resetDecoder();
                     decoder=new Decoder(surface,frame.width,frame.height);
                     listener.size(frame.width,frame.height); continue;
                 }
@@ -82,11 +83,13 @@ public final class MediaReceiver implements Closeable {
                     while(!closed&&!stopped) {
                         int index=codec.dequeueOutputBuffer(info,10000);
                         if(index<0)continue;
+                        stats.decoded(info.presentationTimeUs);
                         // Never discard compressed reference frames. Skip only decoded
                         // outputs when a newer image is already available.
                         for(int drain=0;lowLatency&&renderVideo&&drain<8;drain++) {
                             int newer=codec.dequeueOutputBuffer(info,0);
                             if(newer<0)break;
+                            stats.decoded(info.presentationTimeUs);
                             codec.releaseOutputBuffer(index,false);
                             stats.skipped.incrementAndGet();
                             index=newer;
@@ -102,6 +105,7 @@ public final class MediaReceiver implements Closeable {
                 ByteBuffer buffer=codec.getInputBuffer(index);
                 if(buffer==null||buffer.capacity()<frame.data.length) throw new IOException("영상 프레임이 디코더 용량을 초과했습니다");
                 buffer.clear(); buffer.put(frame.data);
+                if(!frame.config)stats.submitted(frame.pts);
                 codec.queueInputBuffer(index,0,frame.data.length,frame.pts,frame.config?MediaCodec.BUFFER_FLAG_CODEC_CONFIG:0); return;
             }
         }

@@ -23,6 +23,7 @@ public final class ControlQueue {
     private boolean hidActive,closed;
     private long merged;
     private volatile long lastWaitNanos;
+    private long lastTake;
     public synchronized boolean offer(byte[] bytes) {
         if(closed)return false;
         Event e=new Event(bytes,System.nanoTime());
@@ -63,7 +64,7 @@ public final class ControlQueue {
         while(queue.isEmpty()&&!closed)wait();
         if(closed)return null;
         Event e=queue.removeFirst();
-        lastWaitNanos=System.nanoTime()-e.at;
+        lastTake=System.nanoTime();lastWaitNanos=lastTake-e.at;
         track(e.bytes);
         if(queue.isEmpty())return e.bytes;
         ByteArrayOutputStream batch=new ByteArrayOutputStream();
@@ -76,5 +77,10 @@ public final class ControlQueue {
     public synchronized int depth(){return queue.size();}
     public synchronized long merged(){return merged;}
     public long lastWaitNanos(){return lastWaitNanos;}
+    public synchronized long recentWaitNanos(){
+        long now=System.nanoTime();
+        if(!queue.isEmpty())return now-queue.getFirst().at;
+        return lastTake==0||now-lastTake>3000000000L?-1:lastWaitNanos;
+    }
     public synchronized void close(){closed=true;queue.clear();notifyAll();}
 }

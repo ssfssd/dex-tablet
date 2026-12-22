@@ -94,6 +94,7 @@ public final class AdbConnection implements Closeable {
         private final int id;
         private int remoteId;
         private boolean ready, credit, ended, ackPending;
+        private SessionStats controlStats;
         // With the negotiated stop-and-wait ADB protocol, holding just this stream's
         // ACK bounds its backlog without ever blocking the shared USB reader.
         private static final int HIGH_WATER=512*1024, LOW_WATER=128*1024;
@@ -101,7 +102,11 @@ public final class AdbConnection implements Closeable {
         private int queued, offset;
         public volatile long readTimeoutMs;
         Stream(int id) { this.id=id; }
-        synchronized void okay(int remote) { remoteId=remote; ready=true; credit=true; notifyAll(); }
+        public synchronized void observeControl(SessionStats stats){controlStats=stats;}
+        synchronized void okay(int remote) {
+            if(controlStats!=null)controlStats.acknowledged();
+            remoteId=remote;ready=true;credit=true;notifyAll();
+        }
         synchronized boolean received(byte[] data) throws IOException {
             if(ended)return false;
             if(ackPending||queued + data.length > 8*1024*1024) throw new IOException("ADB 스트림 수신 한도 초과");
@@ -128,6 +133,7 @@ public final class AdbConnection implements Closeable {
                 while (!credit && !ended && !closed) await(deadline);
                 if (ended || closed) throw new IOException("ADB 스트림 종료");
                 int n=Math.min(length,maxPayload); credit=false;
+                if(controlStats!=null)controlStats.sentPacket();
                 send(AdbWire.WRTE,id,remoteId,Arrays.copyOfRange(data,off,off+n)); off+=n; length-=n;
             }
         }

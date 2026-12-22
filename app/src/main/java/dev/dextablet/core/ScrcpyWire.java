@@ -53,6 +53,11 @@ public final class ScrcpyWire {
     public static byte[] keyboardReport(byte[] report) {
         return ByteBuffer.allocate(5+report.length).put((byte)13).putShort((short)1).putShort((short)report.length).put(report).array();
     }
+    public static byte[] resize(int width,int height){
+        if(width<240||height<240||width>4096||height>4096)
+            throw new IllegalArgumentException("잘못된 가상화면 크기");
+        return ByteBuffer.allocate(5).put((byte)21).putShort((short)width).putShort((short)height).array();
+    }
     public static byte[] requestClipboard() { return new byte[]{8,0}; }
     public static String clipboardReply(DataInputStream in) throws IOException {
         int size=in.readInt();

@@ -30,6 +30,8 @@
 | 최신 One UI 가상화면 / 보조화면 제약 보고 | https://github.com/sam1am/localdex/blob/main/docs/TECHNICAL.md |
 | Windows 측 비교 자료 | https://github.com/maze-mei/DX-Manager |
 
+0.8.0의 앱 독은 프로젝트의 `PhoneAppReader.java`를 사용합니다. 앱 목록이 필요할 때만 태블릿에 설치된 APK를 갤럭시의 임시 경로에 복사하고, 허용된 USB 세션에서 `app_process`로 실행합니다. APK를 갤럭시에 설치하지 않습니다. 목록을 읽은 뒤와 세션 종료 시 임시 파일 삭제를 시도합니다. 강제 분리 시 파일이 남을 수 있습니다. 제조사 정책에 따라 이름과 아이콘을 확인할 수 없으면 scrcpy 목록이나 패키지명 조회로 전환합니다. 추가 라이브러리나 네트워크 접근은 사용하지 않습니다.
+
 서버 버전은 클라이언트 메시지 형식과 함께 **4.1에 고정**했습니다. DX Manager의 번들 버전과 별개입니다. 임의의 다른 버전 바이너리만 교체하면 호환되지 않을 수 있습니다.
 
 ```

@@ -3,6 +3,12 @@ package dev.dextablet.core;
 /** Select a tablet-sized desktop without depending on a particular brand or aspect ratio. */
 public final class DisplayProfile {
     public interface DecoderSupport { String decoder(int width,int height,int fps); }
+    public static DecoderSupport prefer(DecoderSupport selected,DecoderSupport fallback){
+        return (w,h,f)->{
+            String decoder=selected.decoder(w,h,f);
+            return decoder!=null?decoder:fallback.decoder(w,h,f);
+        };
+    }
     public final int width,height,dpi,fps,bitRate;
     public final String decoder;
     private DisplayProfile(int width,int height,int fps,String decoder) {
@@ -12,6 +18,13 @@ public final class DisplayProfile {
     }
     private DisplayProfile(int w,int h,int density,int rate,int mbps,String name) {
         width=w; height=h; dpi=density; fps=rate; bitRate=mbps*1000000; decoder=name;
+    }
+    // The phone determines aspect and orientation. This probe only selects a likely decoder.
+    public static DisplayProfile mirror(int edge,int fps,int mbps,DecoderSupport support){
+        if(edge<240||edge>4096||(edge&1)!=0)
+            throw new IllegalArgumentException("긴 변은 240~4096 사이의 짝수로 입력하세요");
+        int shortEdge=Math.max(240,(edge*9/16)&~1);
+        return custom(edge,shortEdge,150,fps,mbps,prefer(support,(w,h,f)->support.decoder(h,w,f)));
     }
     public static DisplayProfile custom(int width,int height,int dpi,int fps,int mbps,DecoderSupport support) {
         if(width<240||height<240||width>4096||height>4096||(width|height)%2!=0)

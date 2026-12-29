@@ -22,6 +22,10 @@ public final class AdaptiveQuality {
     public static int nextFps(int current){
         return current>90?90:current>60?60:30;
     }
+    public static int supportedFps(int current,int width,int height,DisplayProfile.DecoderSupport support){
+        for(int rate:new int[]{90,60,30})if(rate<current&&support.decoder(width,height,rate)!=null)return rate;
+        return current;
+    }
     public static int lowerRate(int current){
         return Math.min(current,Math.max(2000000,current*7/10));
     }

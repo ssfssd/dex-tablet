@@ -84,7 +84,19 @@ public final class SessionStats {
         return waitingAck?Math.max(value,now-packetStart):value;
     }
     private static String ms(long nanos){return nanos<0?"—":String.format(Locale.ROOT,"%.1f",nanos/1e6);}
+    private boolean visible=true;
+    public synchronized void visible(boolean show){
+        if(show==visible)return;
+        visible=show;restartSampling();
+    }
+    public synchronized void restartSampling(){
+        previousTime=clock.getAsLong();previousReceive=received.get();previousRender=rendered.get();
+        receivedFps=displayedFps=0;videoBytes=0;history.clear();
+        usb.count=usb.next=ack.count=ack.next=0;
+        resetDecoder();
+    }
     public synchronized void tick(){
+        if(!visible)return;
         long now=clock.getAsLong(),elapsed=now-previousTime;
         if(elapsed>=500000000L) {
             long r=rendered.get(),v=received.get();

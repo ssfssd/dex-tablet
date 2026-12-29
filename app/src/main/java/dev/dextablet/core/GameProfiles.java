@@ -57,6 +57,7 @@ public final class GameProfiles {
     public Set<Integer> mappedKeys(){
         Set<Integer> keys=new HashSet<>();
         for(Profile p:list){
+            if(p.stick)keys.addAll(Arrays.asList(51,29,47,32));
             keys.addAll(p.mapping.keySet());
             for(Layout l:p.layouts.values())keys.addAll(l.points.keySet());
         }
@@ -104,6 +105,21 @@ public final class GameProfiles {
     public void create(String name){
         if(list.size()>=LIMIT)throw new IllegalArgumentException("프로필은 32개까지 만들 수 있습니다");
         list.add(new Profile(validName(name)));select(list.size()-1);
+    }
+    public void duplicate(String name){
+        // Decode once to detach every saved aspect and all mutable key coordinates.
+        if(list.size()>=LIMIT)throw new IllegalArgumentException("프로필은 32개까지 만들 수 있습니다");
+        String next=validName(name);
+        Profile copy=snapshot(encode()).current();
+        copy.name=next;copy.packageId="";
+        list.add(copy);select(list.size()-1);
+    }
+    private static GameProfiles snapshot(String encoded){
+        try{return decode(encoded);}catch(IOException e){throw new IllegalArgumentException("프로필을 복구할 수 없습니다",e);}
+    }
+    public void restore(String encoded){
+        GameProfiles before=snapshot(encoded);
+        list.clear();list.addAll(before.list);select(before.index());
     }
     public void rename(String name){
         if(!name().equals(name.trim()))current().name=validName(name);

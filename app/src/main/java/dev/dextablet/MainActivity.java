@@ -12,20 +12,23 @@ import android.provider.*;
 import android.view.*;
 import android.widget.*;
 import dev.dextablet.core.*;
+import static dev.dextablet.ThemeKit.*;
 import java.io.*;
 import java.util.*;
 
 public final class MainActivity extends Activity implements TextureView.SurfaceTextureListener {
     private static final String USB_PERMISSION="dev.dextablet.USB_PERMISSION";
-    private static final int UPLOAD=40,DOWNLOAD=41,TREE=42,EXPORT=43,IMPORT=44,SEND_FOLDER=45,GET_FOLDER=46;
+    private static final int UPLOAD=40,DOWNLOAD=41,TREE=42,EXPORT=43,IMPORT=44,SEND_FOLDER=45,GET_FOLDER=46,BACKUP=47,RESTORE=48;
     private static final int BUTTON_CODE=10000;
-    private static final int BG=0xff101722,PANEL=0xff1b2738,INK=0xfff4f7fc,MUTED=0xffaebdd1,ACCENT=0xff60e5ca;
     private UsbManager usbManager;
     private TabletCapabilities tabletCapabilities;
     private String compatibilityIssue;
     private final ArrayList<UsbDevice> devices=new ArrayList<>();
-    private Spinner deviceChoice,qualityChoice,modeChoice;
-    private CheckBox audioChoice,hidChoice;
+    private Spinner deviceChoice;
+    private SetupPanel landing;
+    private boolean usePrevious;
+    private String failureNote;
+    private boolean samsungWithoutAdb;
     private TextView status,screenLabel;
     private Button connect,refresh,stop;
     private View setupPanel;
@@ -57,20 +60,23 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     private int mouseButtons,lastX,lastY,bindKey;
     private boolean fullScreen,resumed,autoAttempt,sessionDisplayed;
     private String profileKey;
+    private final ProfileChoice profileChoice=new ProfileChoice();
+    private void acceptProfile(String key){profileKey=key;profileChoice.accept(key);}
     private final ReconnectPolicy retry=new ReconnectPolicy();
-    private boolean restoringChoices,ignoreBindingClick;
+    private boolean ignoreBindingClick;
     private DeviceProfile options=new DeviceProfile();
     private LinearLayout root;
     private TextView title,hud;
     private View toolbarFrame;
-    private Button leaveFull,advanced;
-    private CheckBox reconnectChoice,lowChoice,statsChoice,quickChoice,adaptiveChoice,resizeChoice;
+    private Button leaveFull;
     private ControllerBridge controllers;
     private MappingOverlay mapping;
     private PerformanceGraph graph;
-    private Button doneEditing,moreSettings;
-    private boolean editing,keepAlive,manualStop,retriedHid,retriedCodec,autoGame,startedApp;
-    private String foregroundApp="",battery="확인 중",assessment="";
+    private Button doneEditing;
+    private boolean editing,keepAlive,manualStop,retriedHid,retriedCodec,startedApp;
+    private final GameMode gameMode=new GameMode();
+    private String foregroundApp="",battery="확인 중";
+    private Tuning.Result measurement;
     private int rateChanges;
     private boolean codecIssue;
     private void checkCodec(){
@@ -85,7 +91,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     private final ClipSync sync=new ClipSync();
     private final ClipboardManager.OnPrimaryClipChangedListener copied=this::onCopied;
     private final Runnable dimButton=()->{
-        if(fullScreen&&options.hideControl)leaveFull.setAlpha(.16f);
+        if(fullScreen&&options.hideControl)leaveFull.setAlpha(options.opacity/100f);
     };
     private long clipboardUntil;
     private AlertDialog activeDialog,subDialog;
@@ -97,7 +103,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
             if(!running)return;
             long now=SystemClock.elapsedRealtime();
             session.tick(now,resumed&&options.autoProfile&&options.games.hasLinked()&&!editing&&!dialogOpen&&!picker);
-            if(!resumed||picker){measureAt=0;pressure.reset();main.postDelayed(this,1000);return;}
+            if(!resumed||picker){measurement=null;measureAt=0;pressure.reset();main.postDelayed(this,1000);return;}
             if(options.stats&&!editing){
                 hud.setText(String.format(Locale.ROOT,"%s\n%d × %d · %s · 상한 %.1f Mbps%s\n%s",
                         session.performance(),remoteWidth,remoteHeight,codecName(),pendingConfig.bitRate/1e6,
@@ -105,8 +111,8 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
                 graph.update(session.samples());
             }
             if(measureAt!=0&&now>=measureAt){
-                assessment=assess();measureAt=0;
-                if(!assessment.startsWith("활동 표본 부족")&&hasWindowFocus()&&!editing&&!batchBusy)toast(assessment);
+                measurement=measure();measureAt=0;
+                if(!measurement.message.startsWith("활동 표본 부족")&&hasWindowFocus()&&!editing&&!batchBusy)toast(measurement.message);
             }
             if(syncActive()&&now>=nextClipboard&&clipboardUntil==0){
                 nextClipboard=now+1500;send(ScrcpyWire.requestClipboard());
@@ -137,7 +143,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
                 if(session!=null&&device!=null&&session.matches(device)){manualStop=true;reduced=null;session.stop("USB 케이블 연결이 해제되었습니다");}
                 else if(selected!=null&&device!=null&&selected.getDeviceName().equals(device.getDeviceName())&&busy) idle("USB 기기가 분리되었습니다");
                 if(!busy) scan();
-            } else if(!busy){scan();handleAttach(intent);}
+            } else if(!busy){failureNote=null;scan();handleAttach(intent);}
         }
     };
     @Override public void onCreate(Bundle state) {
@@ -148,7 +154,8 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         tabletCapabilities=new TabletCapabilities();
         if(usbManager==null||!getPackageManager().hasSystemFeature(android.content.pm.PackageManager.FEATURE_USB_HOST))
             compatibilityIssue="이 태블릿은 Android USB 호스트/OTG 기능을 제공하지 않습니다";
-        else if(!tabletCapabilities.available())compatibilityIssue="이 태블릿에서 H.264 영상 디코더를 찾지 못했습니다";
+        else if(!tabletCapabilities.available()&&!tabletCapabilities.hevcAvailable())compatibilityIssue="영상 디코더가 없습니다. H.264 또는 H.265를 지원하는 태블릿이 필요합니다";
+        else if(!tabletCapabilities.available())options.hevc=true;
         controllers=new ControllerBridge(this,this::send);
         buildUi();
         IntentFilter filter=new IntentFilter(USB_PERMISSION);
@@ -160,6 +167,10 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     }
     @Override protected void onNewIntent(Intent intent){
         super.onNewIntent(intent);
+        if(ConnectionService.STOP.equals(intent.getAction())&&session!=null){
+            if(dialogOpen){toast("열려 있는 메뉴를 닫고 종료를 선택하세요");return;}
+            exitDialog();return;
+        }
         if(!busy){scan();handleAttach(intent);}
     }
     private void handleAttach(Intent intent){
@@ -180,7 +191,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
             String key=DeviceProfile.key(device);
             DeviceProfile saved=DeviceProfile.load(this,key);
             if(!quickStart.consume(device.getDeviceName(),key,saved!=null&&saved.quick))return;
-            deviceChoice.setSelection(i);profileKey=key;showChoices(saved);selected=device;adjustments=0;
+            deviceChoice.setSelection(i);acceptProfile(key);showChoices(saved);selected=device;adjustments=0;
             requestPermission();return;
         }
     }
@@ -192,33 +203,14 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
             root.setPadding(dp(16)+insets.getSystemWindowInsetLeft(),dp(10)+insets.getSystemWindowInsetTop(),
                     dp(16)+insets.getSystemWindowInsetRight(),dp(10)+insets.getSystemWindowInsetBottom()); return insets;
         });
-        title=text("DeX Tablet",23,INK); title.setTypeface(null,Typeface.BOLD); root.addView(title);
+        title=text("DeX Tablet",21,INK); icon(title,"brand",ACCENT,26); title.setTypeface(null,Typeface.BOLD); root.addView(title);
         status=text("갤럭시를 USB 데이터 케이블로 연결하세요",14,MUTED); root.addView(status);
         toolsBar=new LinearLayout(this); toolsBar.setOrientation(LinearLayout.HORIZONTAL);
         HorizontalScrollView toolsScroll=new HorizontalScrollView(this); toolsScroll.setHorizontalScrollBarEnabled(false); toolsScroll.addView(toolsBar); root.addView(toolsScroll);
         toolbarFrame=toolsScroll;toolbarFrame.setVisibility(View.GONE);
-        tool("전체 화면",()->setFullScreen(true));
-        tool("앱 독",this::appDock);
-        tool("성능",this::performanceMenu);
-        tool("영상 새로고침",this::refreshVideo);
-        tool("폰 화면",this::screenPower);
-        tool("게임 매핑",this::gameSettings);
-        tool("게임 전환",this::toggleGame);
-        tool("마우스 시점",this::toggleLook);
-        tool("뒤로",()->tapKey(KeyEvent.KEYCODE_BACK)); tool("홈",()->tapKey(KeyEvent.KEYCODE_HOME)); tool("최근 앱",()->tapKey(KeyEvent.KEYCODE_APP_SWITCH));
-        tool("한/영",()->tapKey(KeyEvent.KEYCODE_LANGUAGE_SWITCH));
-        tool("키보드 설정",()->send(new byte[]{15}));
-        tool("키·연결 설정",this::connectionOptions);
-        tool("클립보드",this::clipboardMenu);
-        tool("폴더 보내기",this::pickFolder);
-        tool("파일 보내기",()->{if(!batchBusy)pickUpload();else toast("파일 전송 중입니다");});
-        tool("파일 받기",()->{if(!batchBusy&&!dialogOpen){chosen.clear();browse("/sdcard/Download");}else toast("파일 작업 중입니다");});
-        transferButton=button("전송 취소",this::transferAction);
-        toolsBar.addView(transferButton);transferButton.setVisibility(View.GONE);
-        tool("소리 켜기/끄기",()->{muted=!muted;if(session!=null)session.mute(muted);toast(muted?"태블릿 소리 꺼짐":"태블릿 소리 켜짐");});
-        stop=button("연결 종료",this::stopManually); toolsBar.addView(stop);
+        setupToolbar();
         setTools(false);
-        viewer=new FrameLayout(this); viewer.setBackgroundColor(0xff090e16);
+        viewer=new FrameLayout(this); viewer.setBackgroundColor(BG);
         LinearLayout.LayoutParams vp=new LinearLayout.LayoutParams(-1,0,1); vp.topMargin=dp(10); root.addView(viewer,vp);
         texture=new TextureView(this); texture.setSurfaceTextureListener(this); texture.setFocusable(true); texture.setFocusableInTouchMode(true);
         viewer.addView(texture,new FrameLayout.LayoutParams(-1,-1));
@@ -227,11 +219,11 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         texture.setOnCapturedPointerListener((v,event)->capturedMouse(event));
         texture.setOnTouchListener((v,event)->touch(event)); texture.setOnGenericMotionListener((v,event)->mouse(event));
         viewer.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->{
-            updateTransform();fitSetup();positionControl();
+            updateTransform();updateAdvanced();positionControl();
             if(r-l!=or-ol||b-t!=ob-ot)scheduleResize();
         });
         screenLabel=text("휴대폰의 DeX 화면이 여기에 표시됩니다",17,MUTED); screenLabel.setGravity(Gravity.CENTER);
-        viewer.addView(screenLabel,new FrameLayout.LayoutParams(-1,-1)); screenLabel.setClickable(false);
+        viewer.addView(screenLabel,new FrameLayout.LayoutParams(-1,-1)); screenLabel.setClickable(false);screenLabel.setVisibility(View.GONE);
         hud=text("",12,ACCENT);hud.setBackgroundColor(0xc4101722);hud.setPadding(dp(10),dp(6),dp(10),dp(6));
         hud.setVisibility(View.GONE);viewer.addView(hud,new FrameLayout.LayoutParams(-2,-2,Gravity.TOP|Gravity.START));
         graph=new PerformanceGraph(this);graph.setVisibility(View.GONE);
@@ -243,72 +235,133 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         attachControl();
         doneEditing=button("위치 편집 완료",()->setEditing(false));doneEditing.setVisibility(View.GONE);
         viewer.addView(doneEditing,new FrameLayout.LayoutParams(-2,-2,Gravity.TOP|Gravity.CENTER_HORIZONTAL));
-        LinearLayout setup=new LinearLayout(this);setup.setOrientation(LinearLayout.VERTICAL);
-        setup.setBackground(round(PANEL,18));setup.setPadding(dp(22),dp(12),dp(22),dp(12));
-        ScrollView scroll=new ScrollView(this); LinearLayout card=new LinearLayout(this); card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(4),dp(8),dp(4),dp(8));scroll.addView(card);
-        setup.addView(scroll,new LinearLayout.LayoutParams(-1,-2,1));
-        FrameLayout.LayoutParams cp=new FrameLayout.LayoutParams(dp(540),-2,Gravity.CENTER); cp.setMargins(dp(12),dp(12),dp(12),dp(12)); viewer.addView(setup,cp); setupPanel=setup;
-        card.addView(text("갤럭시를 태블릿의 작업 공간으로",22,INK));
-        card.addView(text("DeX 지원 갤럭시 → USB → 안드로이드 태블릿\nAndroid 9 이상 · USB 호스트/OTG 필요",14,MUTED));
-        card.addView(text("1  연결할 갤럭시",14,ACCENT)); deviceChoice=spinner(new String[]{"연결된 갤럭시 없음"}); card.addView(deviceChoice);
-        refresh=button("USB 기기 다시 찾기",this::scan); card.addView(refresh);
-        card.addView(text("2  화면 품질",14,ACCENT));
-        LinearLayout presets=new LinearLayout(this);card.addView(presets);
-        String[] presetNames={"사무용","게임용","고화질","폰 게임"};
-        for(int i=0;i<presetNames.length;i++){
-            final int index=i;
-            Button preset=button(presetNames[i],()->preset(index));
-            preset.setMinWidth(0);preset.setMinimumWidth(0);preset.setTextSize(13);preset.setPadding(0,0,0,0);
-            presets.addView(preset,new LinearLayout.LayoutParams(0,-2,1));
-        }
-        qualityChoice=spinner(new String[]{"자동 · 60 FPS 우선","고화질 · 긴 변 최대 2560","가볍게 · 최대 1280 / 30 FPS",
-                "사용자 지정 · 고급 설정","부드러움 우선 · 최대 90 FPS","사무용 · 최대 60 FPS / 8 Mbps","저지연 게임 · 최대 120 FPS"});
-        card.addView(qualityChoice);
-        advanced=button("",this::showAdvanced);updateAdvanced();card.addView(advanced);
-        card.addView(text("3  실행 방식",14,ACCENT));
-        modeChoice=spinner(new String[]{"가상화면 · 권장", "보조화면 · 호환 모드","폰 화면 미러링 · 모바일 게임"}); card.addView(modeChoice);
-        moreSettings=button("",this::connectionOptions);card.addView(moreSettings);updateAdvanced();
-        audioChoice=new CheckBox(this); audioChoice.setText("갤럭시 소리를 태블릿에서 재생"); audioChoice.setTextColor(INK); audioChoice.setChecked(true); card.addView(audioChoice);
-        hidChoice=new CheckBox(this); hidChoice.setText("물리 키보드 전달 · 한글/단축키 권장"); hidChoice.setTextColor(INK); hidChoice.setChecked(true); card.addView(hidChoice);
-        lowChoice=checkBox("저지연 모드 · 최신 화면 우선",true);card.addView(lowChoice);
-        resizeChoice=checkBox("전체 화면과 회전에 가상화면 크기 맞춤",true);card.addView(resizeChoice);
-        adaptiveChoice=checkBox("성능 자동 조절 · 해상도와 최대 FPS",false);card.addView(adaptiveChoice);
-        card.addView(text("크기 맞춤이 켜진 가상화면은 연결을 유지하며 줄입니다. 이후 FPS·비트레이트 변경은 최대 3번 다시 연결하며 창 배치가 달라질 수 있습니다. 보조화면에서는 적용되지 않습니다.",13,MUTED));
-        statsChoice=checkBox("성능 표시 · FPS, 입력 대기, USB, 디코딩",false);card.addView(statsChoice);
-        quickChoice=checkBox("빠른 연결 · 이 갤럭시를 USB로 연결할 때 시작",false);card.addView(quickChoice);
-        reconnectChoice=checkBox("같은 갤럭시 자동 재연결 · 앱을 열어 둔 동안",false);card.addView(reconnectChoice);
-        reconnectChoice.setOnCheckedChangeListener((v,on)->{if(!on&&!busy&&!restoringChoices)cancelReconnect();});
+        transferButton=button("전송 관리",this::fileManager);
+        transferButton.setVisibility(View.GONE);
+        FrameLayout.LayoutParams progressParams=new FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL);
+        progressParams.bottomMargin=dp(10);viewer.addView(transferButton,progressParams);
+        buildSetup();
+    }
+    private void buildSetup(){
+        landing=new SetupPanel(this,new SetupPanel.Actions(){
+            public void mode(int id){options.mode=id;updateAdvanced();}
+            public void quality(int id){
+                if(id==DisplayProfile.CUSTOM){showAdvanced();return;}
+                options.quality=id;
+                updateAdvanced();
+            }
+            public void scan(){failureNote=null;MainActivity.this.scan();}
+            public void connect(boolean previous){requestStart(previous);}
+            public void settings(){connectionOptions();}
+            public void help(){helpMenu();}
+        });
+        viewer.addView(landing,new FrameLayout.LayoutParams(-1,-1));
+        setupPanel=landing;deviceChoice=landing.devices;refresh=landing.scan;connect=landing.connect;
         deviceChoice.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener(){
-            public void onItemSelected(AdapterView<?> parent,View item,int index,long id){onDeviceChoice(index);}
+            public void onItemSelected(AdapterView<?> parent,View item,int index,long id){onDeviceChoice(index);updateAdvanced();}
             public void onNothingSelected(AdapterView<?> parent){}
         });
-        connect=button("유선 DeX 시작",this::requestStart); connect.setTextColor(BG); connect.setBackgroundTintList(android.content.res.ColorStateList.valueOf(ACCENT)); setup.addView(connect);
-        Button help=button("연결 방법과 지원 범위",this::help); card.addView(help);
-        card.addView(button("연결 진단 복사",()->{String report=session==null?lastReport:session.diagnosticReport();((ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("DeX Tablet diagnostic",report));toast("연결 진단 내용을 복사했습니다");}));
-        card.addView(text("갤럭시: USB 디버깅 켜기 → 연결 허용\n태블릿: USB 제어 주체 / OTG 호스트\n카메라·마이크·랜카드의 USB 장치 전달은 지원하지 않습니다.",12,MUTED));
-        // Fit setup card on narrow/multi-window displays, too.
-        viewer.post(this::fitSetup);
+        viewer.post(this::updateAdvanced);
     }
-    private void fitSetup(){if(setupPanel==null)return;FrameLayout.LayoutParams p=(FrameLayout.LayoutParams)setupPanel.getLayoutParams();int w=Math.min(dp(540),Math.max(1,viewer.getWidth()-dp(24)));if(p.width!=w){p.width=w;setupPanel.setLayoutParams(p);}}
-    private void scan() {
-        if(busy) return;
-        int oldIndex=deviceChoice.getSelectedItemPosition();
-        String oldPath=oldIndex>=0&&oldIndex<devices.size()?devices.get(oldIndex).getDeviceName():null;
-        devices.clear();
-        if(compatibilityIssue!=null){status.setText(compatibilityIssue);connect.setEnabled(false);return;}
-        for(UsbDevice d:usbManager.getDeviceList().values()) if(d.getVendorId()==0x04e8&&UsbTransport.find(d)!=null) devices.add(d);
+    private String configLabel(DexSession.Config c){
+        String size=c.mirror?"폰 비율 · 긴 변 최대 "+Math.max(c.width,c.height)+" px"
+                :c.width+" × "+c.height+"  ·  "+c.dpi+" DPI";
+        return size+"\n"+(c.hevc?"H.265":"H.264")+"  ·  최대 "+c.fps+" FPS  ·  "+
+                String.format(Locale.KOREA,"%.1f Mbps",c.bitRate/1e6);
+    }
+    private String troubleshooting(String issue){
+        if(issue==null)return "태블릿 USB 설정에서 제어 주체를 ‘이 기기’로 바꾸세요. 데이터 케이블과 갤럭시의 USB 디버깅도 확인하세요.";
+        if(issue.contains("인터페이스"))return "갤럭시의 개발자 옵션에서 USB 디버깅을 켜고 잠금을 푼 뒤 다시 찾기를 누르세요.";
+        if(issue.contains("디코")||issue.contains("FPS")||issue.contains("크기")||issue.contains("영상")||issue.contains("해상도"))
+            return "고급 설정에서 H.265 우선을 바꿔 보거나 화면 품질을 가볍게로 낮추세요.";
+        if(issue.contains("호스트")||issue.contains("OTG"))return "태블릿의 OTG 설정을 확인하세요. USB 호스트 기능이 필요한 앱입니다.";
+        if(issue.contains("권한")||issue.contains("허용")||issue.contains("인증")||issue.contains("디버깅"))
+            return "폰 잠금을 해제한 뒤 태블릿의 USB 접근 요청과 갤럭시의 USB 디버깅 요청을 각각 허용하세요.";
+        if(issue.contains("보조화면")||issue.contains("가상화면"))return "폰의 보조 디스플레이 설정을 확인하고 다른 실행 방식을 선택하세요.";
+        if(issue.contains("USB")||issue.contains("케이블"))return "허브를 분리하고 데이터 케이블로 직접 연결한 뒤 USB 제어 주체를 확인하세요.";
+        return "연결 안내에서 진단 기록을 확인하고 다시 시작하세요.";
+    }
+    private void showStage(int done,String message){
+        if(landing!=null&&!sessionDisplayed)landing.step(done);
+        if(busy&&!sessionDisplayed){
+            String[] names={"USB 감지","접근 허용","폰 인증","화면 준비"};
+            StringBuilder stages=new StringBuilder();
+            for(int i=0;i<4;i++){
+                if(i>0)stages.append("   ›   ");
+                stages.append(i<done?"✓ ":i==done?"● ":"").append(names[i]);
+            }
+            screenLabel.setText(stages+"\n\n"+message);
+        }
+        status.setText(message);
+    }
+    private void scan(){
+        if(busy)return;
+        int previous=deviceChoice.getSelectedItemPosition();
+        String path=previous>=0&&previous<devices.size()?devices.get(previous).getDeviceName():null;
+        devices.clear();samsungWithoutAdb=false;
+        if(compatibilityIssue==null){
+            for(UsbDevice d:usbManager.getDeviceList().values()){
+                if(d.getVendorId()!=0x04e8)continue;
+                if(UsbTransport.find(d)!=null)devices.add(d);else samsungWithoutAdb=true;
+            }
+        }
         devices.sort(Comparator.comparing(UsbDevice::getDeviceName));
         ArrayList<String> labels=new ArrayList<>();
-        for(int i=0;i<devices.size();i++) { UsbDevice d=devices.get(i);labels.add((i+1)+". "+(d.getProductName()==null?"Samsung Galaxy":d.getProductName())); }
-        if(labels.isEmpty()) labels.add("연결된 갤럭시 없음 · USB 디버깅/케이블 확인");
-        ArrayAdapter<String> adapter=new ArrayAdapter<>(this,android.R.layout.simple_spinner_dropdown_item,labels); deviceChoice.setAdapter(adapter);
-        for(int i=0;i<devices.size();i++)if(devices.get(i).getDeviceName().equals(oldPath))deviceChoice.setSelection(i);
-        connect.setEnabled(!devices.isEmpty());
-        status.setText(devices.isEmpty()?"USB 기기 대기 중 · 태블릿이 USB 제어 주체인지 확인하세요":"갤럭시를 선택하고 유선 DeX 시작을 누르세요");
+        for(int i=0;i<devices.size();i++){
+            UsbDevice d=devices.get(i);labels.add((i+1)+". "+deviceName(d));
+        }
+        deviceChoice.setAdapter(new ArrayAdapter<>(this,android.R.layout.simple_spinner_dropdown_item,labels));
+        for(int i=0;i<devices.size();i++)if(devices.get(i).getDeviceName().equals(path))deviceChoice.setSelection(i);
+        onDeviceChoice(deviceChoice.getSelectedItemPosition());
+        updateAdvanced();
+        status.setText(compatibilityIssue!=null?"지원 확인 필요":devices.isEmpty()?"USB 연결 대기":"연결 준비 완료");
+    }
+    private String deviceName(UsbDevice d){return d.getProductName()==null?"Samsung Galaxy":d.getProductName();}
+    private void updateAdvanced(){
+        if(landing==null||busy)return;
+        int i=deviceChoice.getSelectedItemPosition();
+        UsbDevice d=i>=0&&i<devices.size()?devices.get(i):null;
+        boolean permission=d!=null&&usbManager.hasPermission(d);
+        boolean saved=permission&&DeviceProfile.exists(this,DeviceProfile.key(d));
+        String estimate="화면 크기 확인 중";boolean valid=false;
+        if(viewer.getWidth()>0&&viewer.getHeight()>0){
+            try{
+                DexSession.Config c=options.config(viewer.getWidth(),estimatedHeight(),tabletCapabilities,maxRefresh(),options.hevc);
+                estimate=configLabel(c);valid=true;
+            }catch(IllegalArgumentException ex){estimate=ex.getMessage();}
+        }
+        landing.display(options,estimate,valid);
+        String issue=compatibilityIssue!=null?compatibilityIssue:
+                d==null&&samsungWithoutAdb?"삼성 USB 기기에 디버깅 인터페이스가 없습니다":failureNote;
+        String advice=issue!=null?troubleshooting(issue):d==null?troubleshooting(null):"갤럭시 잠금을 해제하고 폰에 나타나는 USB 디버깅 요청을 허용하세요.";
+        landing.detected(d==null?null:deviceName(d),permission,saved,issue,advice,valid);
+        if(retry.waiting()){landing.last.setText("자동 재연결 중단");landing.last.setVisibility(View.VISIBLE);landing.last.setEnabled(true);}
+        else landing.last.setText("마지막 설정으로 바로 시작");
+    }
+    private int estimatedHeight(){
+        int h=viewer.getHeight();
+        if(toolbarFrame.getVisibility()==View.GONE&&!sessionDisplayed){
+            toolbarFrame.measure(View.MeasureSpec.makeMeasureSpec(viewer.getWidth(),View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(0,View.MeasureSpec.UNSPECIFIED));
+            h=Math.max(1,h-toolbarFrame.getMeasuredHeight());
+        }
+        return h;
+    }
+    private void showChoices(DeviceProfile next){options=next;updateAdvanced();}
+    private void helpMenu(){
+        showPanel(new AlertDialog.Builder(this).setTitle("연결 도움말")
+            .setItems(new String[]{"연결 방법과 지원 범위","마지막 연결 진단 보기","전체 설정 백업 및 복원"},(d,i)->{
+                if(i==0)help();else if(i==2)backupMenu();else{
+                    String report=session==null?lastReport:session.diagnosticReport();
+                    showPanel(new AlertDialog.Builder(this).setTitle("연결 진단").setMessage(report)
+                            .setPositiveButton("복사",(a,w)->{
+                                ((ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("DeX Tablet",report));
+                                toast("연결 진단을 복사했습니다");
+                            }).setNegativeButton("닫기",null).create());
+                }
+            }).setNegativeButton("닫기",null).create());
     }
     private CheckBox checkBox(String name,boolean checked) {
-        CheckBox view=new CheckBox(this);view.setText(name);view.setTextColor(INK);view.setChecked(checked);
+        CheckBox view=new CheckBox(this);view.setText(name);view.setTextColor(INK);view.setChecked(checked);view.setMinHeight(dp(46));
         return view;
     }
     private EditText number(LinearLayout card,String label,int initial) {
@@ -326,67 +379,59 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         LinearLayout card=new LinearLayout(this);card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(dp(22),dp(10),dp(22),dp(8));
         ScrollView scroll=new ScrollView(this);scroll.addView(card);
-        card.addView(text("가로·세로는 짝수로 입력하세요. 실제 FPS는 갤럭시 화면과 디코더, 앱에 따라 달라집니다.",14,MUTED));
-        EditText w=number(card,"가로 px · 240~4096",options.width);
-        EditText h=number(card,"세로 px · 240~4096",options.height);
-        EditText dpi=number(card,"DPI · 100~640",options.dpi);
+        boolean mirror=options.mode==2;
+        card.addView(text(mirror?"폰 화면 비율을 유지합니다. 긴 변의 상한만 짝수로 지정하세요.":"가로·세로는 짝수로 입력하세요. 실제 FPS는 갤럭시 화면과 디코더, 앱에 따라 달라집니다.",14,MUTED));
+        EditText w=number(card,mirror?"긴 변 최대 px · 240~4096":"가로 px · 240~4096",mirror?options.mirrorEdge:options.width);
+        EditText h=mirror?null:number(card,"세로 px · 240~4096",options.height);
+        EditText dpi=mirror?null:number(card,"DPI · 100~640",options.dpi);
         card.addView(text("최대 FPS",13,MUTED));
         Spinner rate=spinner(new String[]{"30 FPS","60 FPS","90 FPS","120 FPS"});
         for(int i=0;i<DeviceProfile.RATES.length;i++)if(DeviceProfile.RATES[i]==options.fps)rate.setSelection(i);
         card.addView(rate);
         EditText bitrate=number(card,"비트레이트 · 1~100 Mbps",options.mbps);
         CheckBox fit=checkBox("사용자 지정도 화면 비율에 맞춤 · 긴 변을 상한으로 사용",options.customResize);
-        card.addView(fit);
+        if(options.mode==0)card.addView(fit);
         TextView error=text("",14,0xffffad9c);card.addView(error);
-        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("고급 화면 설정").setView(scroll)
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("화면 품질 직접 설정").setView(scroll)
                 .setNegativeButton("취소",null).setPositiveButton("직접 설정 적용",null).create();
-        dialog.show();
+        showPanel(dialog);sizePanel(dialog,490,0);
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
             try{
-                DisplayProfile d=DisplayProfile.custom(value(w),value(h),value(dpi),
-                        DeviceProfile.RATES[rate.getSelectedItemPosition()],value(bitrate),tabletCapabilities);
-                options.width=d.width;options.height=d.height;options.dpi=d.dpi;options.fps=d.fps;
-                options.mbps=d.bitRate/1000000;options.customResize=fit.isChecked();
-                if(options.customResize)resizeChoice.setChecked(true);
-                qualityChoice.setSelection(DisplayProfile.CUSTOM);updateAdvanced();dialog.dismiss();
+                DisplayProfile.DecoderSupport decoder=options.hevc?
+                        DisplayProfile.prefer(tabletCapabilities.codec(true),tabletCapabilities):tabletCapabilities;
+                int fps=DeviceProfile.RATES[rate.getSelectedItemPosition()],mbps=value(bitrate);
+                if(mirror){
+                    DisplayProfile.mirror(value(w),fps,mbps,decoder);
+                    options.mirrorEdge=value(w);
+                }else{
+                    DisplayProfile d=DisplayProfile.custom(value(w),value(h),value(dpi),fps,mbps,decoder);
+                    options.width=d.width;options.height=d.height;options.dpi=d.dpi;
+                    if(options.mode==0){
+                        options.customResize=fit.isChecked();
+                        if(options.customResize)options.resize=true;
+                    }
+                }
+                options.fps=fps;options.mbps=mbps;
+                options.quality=DisplayProfile.CUSTOM;updateAdvanced();dialog.dismiss();
             }catch(IllegalArgumentException e){error.setText(e.getMessage());scroll.post(()->scroll.fullScroll(View.FOCUS_DOWN));}
         });
     }
-    private void updateAdvanced(){
-        if(moreSettings!=null)moreSettings.setText("키·연결 설정  ·  "+(options.hevc?"H.265 우선":"H.264")+"  ·  최소 "+options.floor+" px");
-        advanced.setText(String.format(Locale.ROOT,"고급 설정  ·  %d × %d  /  %d DPI  /  %d FPS  /  %d Mbps",
-                options.width,options.height,options.dpi,options.fps,options.mbps));
-    }
-    private void readChoices(){
-        options.quality=qualityChoice.getSelectedItemPosition();options.mode=modeChoice.getSelectedItemPosition();
-        options.audio=audioChoice.isChecked();options.hid=hidChoice.isChecked();options.lowLatency=lowChoice.isChecked();
-        options.stats=statsChoice.isChecked();options.reconnect=reconnectChoice.isChecked();
-        options.quick=quickChoice.isChecked();options.adaptive=adaptiveChoice.isChecked();options.resize=resizeChoice.isChecked();
-    }
-    private void showChoices(DeviceProfile next){
-        restoringChoices=true;
-        options=next;qualityChoice.setSelection(next.quality);modeChoice.setSelection(next.mode);
-        audioChoice.setChecked(next.audio);hidChoice.setChecked(next.hid);lowChoice.setChecked(next.lowLatency);
-        statsChoice.setChecked(next.stats);reconnectChoice.setChecked(next.reconnect);updateAdvanced();
-        quickChoice.setChecked(next.quick);adaptiveChoice.setChecked(next.adaptive);resizeChoice.setChecked(next.resize);
-        restoringChoices=false;
-    }
     private void saveChoices(){
-        if(!sessionDisplayed)return;
+        if(!sessionDisplayed||!profileChoice.accepted(profileKey)||editing||editSnapshot!=null)return;
         boolean current=options.game;
-        if(autoGame)options.game=false;
+        if(gameMode.automatic())options.game=false;
         try{options.save(this,profileKey);}finally{options.game=current;}
     }
     private void onDeviceChoice(int index){
         if(busy||retry.waiting()||index<0||index>=devices.size())return;
         UsbDevice phone=devices.get(index);
         String key=usbManager.hasPermission(phone)?DeviceProfile.key(phone):null;
-        if(key!=null&&key.equals(profileKey))return;
+        if(profileChoice.accepted(key))return;
         if(profileKey!=null||key!=null){
             DeviceProfile saved=DeviceProfile.load(this,key);
             showChoices(saved==null?new DeviceProfile():saved);
         }
-        profileKey=key;
+        acceptProfile(key);
     }
     private void cancelReconnect(){
         retry.cancel();autoAttempt=false;main.removeCallbacks(tryReconnect);quickStart.cancel();main.removeCallbacks(startAttached);
@@ -394,6 +439,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     }
     private void reconnect(){
         if(!retry.waiting()||!resumed||busy||picker||isFinishing()||isDestroyed())return;
+        if(dialogOpen){main.postDelayed(tryReconnect,1000);return;}
         if(surface==null||!surface.isValid()||viewer.getWidth()==0||viewer.getHeight()==0)return;
         if(!hasWindowFocus()){main.postDelayed(tryReconnect,1000);return;}
         scan();
@@ -407,50 +453,57 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
             main.postDelayed(tryReconnect,2000);
             return;
         }
-        if(!retry.beginAttempt()){cancelReconnect();status.setText("자동 재연결 중단 · 수동으로 다시 시작하세요");return;}
+        if(!retry.beginAttempt()){cancelReconnect();updateAdvanced();status.setText("자동 재연결 중단 · 수동으로 다시 시작하세요");return;}
         selected=found;autoAttempt=true;requestPermission();
     }
-    private void requestStart() {
-        if(busy||devices.isEmpty()||compatibilityIssue!=null)return;
+    private void requestStart(boolean previous) {
+        if(previous&&retry.waiting()){cancelReconnect();scan();status.setText("자동 재연결을 중단했습니다");return;}
+        if(busy||dialogOpen||picker||devices.isEmpty()||compatibilityIssue!=null)return;
         int index=deviceChoice.getSelectedItemPosition();if(index<0||index>=devices.size())return;
         if(retry.waiting()&&(!usbManager.hasPermission(devices.get(index))||!retry.matches(DeviceProfile.key(devices.get(index))))){
             cancelReconnect();onDeviceChoice(index);
         }
-        cancelReconnect();adjustments=0;readChoices();selected=devices.get(index);
+        cancelReconnect();adjustments=0;usePrevious=previous;selected=devices.get(index);
         requestPermission();
     }
     private void permissionReady(){
         if(!busy||session!=null||selected==null)return;
-        String key=DeviceProfile.key(selected);
+        showStage(2,"갤럭시의 USB 디버깅 요청을 확인하세요");
+        resolveProfile(DeviceProfile.key(selected));
+    }
+    private void resolveProfile(String key){
         if(autoAttempt&&!retry.matches(key)){
-            cancelReconnect();profileKey=null;showChoices(new DeviceProfile());
+            cancelReconnect();acceptProfile(null);showChoices(new DeviceProfile());
             idle("다른 갤럭시입니다. 직접 선택하여 연결하세요");return;
         }
-        boolean fresh=key!=null&&!key.equals(profileKey);
-        profileKey=key;
+        boolean fresh=key!=null&&!profileChoice.accepted(key);
         DeviceProfile saved=DeviceProfile.load(this,key);
-        if(autoAttempt){
+        if(usePrevious){
+            usePrevious=false;
+            if(saved==null){idle("저장된 설정이 없습니다. 화면 품질을 선택하고 시작하세요");return;}
+            showChoices(saved);
+        } else if(autoAttempt){
             if(saved==null||!saved.reconnect){cancelReconnect();idle("다시 연결할 설정이 없습니다");return;}
             showChoices(saved);
-        } else if(fresh&&saved!=null){
+        } else if(profileChoice.needsChoice(key,saved!=null)){
             activeDialog=new AlertDialog.Builder(this).setTitle("저장한 기기 설정")
                 .setMessage("이 갤럭시에서 마지막으로 사용한 설정을 불러올까요?")
-                .setPositiveButton("불러오기",(d,w)->{if(busy){showChoices(saved);configureSession();}})
+                .setPositiveButton("불러오기",(d,w)->{if(busy){acceptProfile(key);showChoices(saved);configureSession();}})
                 .setNegativeButton("현재 설정 사용",(d,w)->{if(busy){
-                    options.retainPersonalSettings(saved);configureSession();
+                    acceptProfile(key);options.retainPersonalSettings(saved);configureSession();
                 }})
-                .setOnCancelListener(d->idle("연결 취소")).show();
+                .setOnCancelListener(d->{acceptProfile(null);showChoices(saved);idle("기존 설정을 유지하고 연결을 취소했습니다");}).show();
             return;
         } else if(fresh){
             options.games=new GameProfiles();options.game=false;
         }
-        configureSession();
+        acceptProfile(key);configureSession();
     }
     private void configureSession(){
         if(!busy||selected==null||session!=null)return;
         manualStop=retriedHid=retriedCodec=startedApp=false;rateChanges=0;
         try{
-            pendingConfig=options.config(viewer.getWidth(),viewer.getHeight(),tabletCapabilities,maxRefresh(),options.hevc);
+            pendingConfig=options.config(viewer.getWidth(),estimatedHeight(),tabletCapabilities,maxRefresh(),options.hevc);
             if(options.hevc&&!pendingConfig.hevc)toast("이 설정에서 H.265를 지원하지 않아 H.264를 사용합니다");
         }
         catch(IllegalArgumentException e){cancelReconnect();idle(e.getMessage());return;}
@@ -461,8 +514,9 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         else openSession();
     }
     private void requestPermission() {
-        busy=true; connect.setEnabled(false); refresh.setEnabled(false);
-        status.setText("태블릿의 USB 접근 허용을 확인하세요");
+        busy=true;failureNote=null;connect.setEnabled(false);refresh.setEnabled(false);landing.last.setEnabled(false);
+        setupPanel.setVisibility(View.GONE);screenLabel.setVisibility(View.VISIBLE);
+        showStage(1,"태블릿의 USB 접근 허용을 확인하세요");
         if(usbManager.hasPermission(selected)) { permissionReady();return; }
         Intent intent=new Intent(USB_PERMISSION).setPackage(getPackageName());
         PendingIntent pi=PendingIntent.getBroadcast(this,0,intent,PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_MUTABLE);
@@ -472,17 +526,17 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         if(!busy||session!=null||selected==null||pendingConfig==null)return;
         activeDialog=null;
         if(surface==null||!surface.isValid()) { idle("화면 준비가 완료되지 않았습니다. 다시 시작하세요");return; }
-        codecIssue=false;sessionDisplayed=false;toolbarFrame.setVisibility(View.VISIBLE);
-        setupPanel.setVisibility(View.GONE); screenLabel.setVisibility(View.VISIBLE); screenLabel.setText("DeX 화면 준비 중…");
+        codecIssue=false;sessionDisplayed=false;setupToolbar();setTools(false);toolbarFrame.setVisibility(View.VISIBLE);
+        setupPanel.setVisibility(View.GONE);screenLabel.setVisibility(View.VISIBLE);showStage(2,"DeX 화면 준비 중…");
         usingHid=pendingConfig.hid; muted=false; keyboard.release();sdkKeys.clear();stop.setEnabled(true);
-        lastResizeW=lastResizeH=0;pressure.reset();foregroundApp=assessment="";battery="확인 중";
+        lastResizeW=lastResizeH=0;pressure.reset();foregroundApp="";measurement=null;battery="확인 중";
         final int active=++generation;
         DexSession created=new DexSession(this,selected,pendingConfig,surface,new DexSession.Listener() {
             private void update(Runnable r){ui(()->{if(active==generation)r.run();});}
-            public void status(String message){update(()->status.setText(message));}
+            public void status(String message){update(()->showStage(message.startsWith("USB 연결 중")?2:3,message));}
             public void ready(){update(()->{
                 if(session==null||!session.isReady())return;
-                status.setText("첫 화면 수신 대기 중");
+                showStage(3,"첫 화면 수신 대기 중");
                 main.postDelayed(()->{
                     if(active==generation&&session!=null&&!sessionDisplayed&&session.isReady())
                         session.stop("첫 화면을 받지 못했습니다. 해상도나 최대 FPS를 낮춰 다시 연결하세요");
@@ -495,11 +549,12 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
                     width,height,options.floor);
                 releaseInputs();remoteWidth=width;remoteHeight=height;options.games.aspect(width,height);updateTransform();
                 pressure.reset();adaptAfter=SystemClock.elapsedRealtime()+8000;
+                if(sessionDisplayed&&session!=null)resetMeasurement();
                 if(sessionDisplayed&&!batchBusy)connectedStatus();
             });}
             public void firstFrame(){update(()->{
                 if(session==null||!session.isReady()||sessionDisplayed)return;
-                screenLabel.setVisibility(View.GONE);sessionDisplayed=true;
+                landing.step(4);screenLabel.setVisibility(View.GONE);sessionDisplayed=true;setupToolbar();
                 forwardInput=true;setTools(true);texture.requestFocus();saveChoices();
                 retry.displayed(profileKey,options.reconnect);autoAttempt=false;
                 main.postDelayed(()->{
@@ -543,10 +598,11 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         dialogOpen=false;sessionDisplayed=false;batchBusy=false;clipboardUntil=0;
         if(transfers!=null)transfers.plan.cancel();
         if(scanning!=null)scanning.cancel();scanning=null;releaseDrop();
-        transfers=null;transferButton.setVisibility(View.GONE);chosen.clear();downloadPaths.clear();
+        transfers=null;finishFileDialog();transferButton.setVisibility(View.GONE);chosen.clear();downloadPaths.clear();selectedSizes.clear();
         if(fullScreen)setFullScreen(false);
         requestRate(0);refreshStats();toolbarFrame.setVisibility(View.GONE);
         setTools(false);setupPanel.setVisibility(View.VISIBLE);screenLabel.setVisibility(View.GONE);
+        usePrevious=false;failureNote=message!=null&&!message.startsWith("사용자가")&&!message.contains("취소")?message:null;
         refresh.setEnabled(true);scan();status.setText(message);
     }
     private void setTools(boolean enabled) { for(int i=0;i<toolsBar.getChildCount();i++)toolsBar.getChildAt(i).setEnabled(enabled); }
@@ -559,7 +615,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     }
     private void refreshStats(){main.removeCallbacks(updateStats);updateStats.run();}
     private void connectedStatus(){
-        status.setText(String.format(Locale.ROOT,"USB 연결됨 · %d × %d · 최대 %d FPS%s%s",remoteWidth,remoteHeight,pendingConfig.fps,
+        updateToolbarLabels();status.setText(String.format(Locale.ROOT,"USB 연결됨 · %d × %d · 최대 %d FPS%s%s",remoteWidth,remoteHeight,pendingConfig.fps,
                 adjustments>0?" · 자동 조절 "+adjustments+"단계":"",options.game?" · 게임 "+options.games.name():""));
     }
     private void scheduleResize(){
@@ -602,7 +658,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
             return;
         }
         if(profileKey==null)return;
-        int fps=target==null?AdaptiveQuality.nextFps(pendingConfig.fps):pendingConfig.fps;
+        int fps=target==null?AdaptiveQuality.supportedFps(pendingConfig.fps,remoteWidth,remoteHeight,support):pendingConfig.fps;
         if(target==null&&fps==pendingConfig.fps)return;
         DexSession.Config c=new DexSession.Config();
         c.width=target==null?remoteWidth:target[0];c.height=target==null?remoteHeight:target[1];
@@ -635,15 +691,6 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         int max=Math.round(display.getRefreshRate());
         for(Display.Mode mode:display.getSupportedModes())max=Math.max(max,Math.round(mode.getRefreshRate()));
         return max;
-    }
-    private void preset(int which){
-        readChoices();
-        options.mode=which==3?2:0;
-        options.quality=which==0?DisplayProfile.OFFICE:which==2?DisplayProfile.SHARP:DisplayProfile.GAME;
-        options.hevc=which==2;options.lowLatency=true;options.resize=true;
-        showChoices(options);
-        toast(new String[]{"사무용 DeX · 최대 1920 / 60 FPS","게임용 DeX · 최대 1920 / 120 FPS",
-                "고화질 DeX · 최대 2560 / 60 FPS · H.265 우선","폰 화면 미러링 · 최대 120 FPS"}[which]);
     }
     private void tryFallback(){
         if(selected==null||!resumed||!usbManager.hasPermission(selected)||pendingConfig==null||batchBusy||transfers!=null)return;
@@ -680,7 +727,12 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         if(controllers!=null)controllers.enable(false);
         ConnectionService.end(this);keepAlive=false;
         if(mapping!=null){editing=false;doneEditing.setVisibility(View.GONE);mapping.setVisibility(View.GONE);}
-        if(autoGame){options.game=false;autoGame=false;}
+        if(editSnapshot!=null){
+            options.games.restore(editSnapshot.games);options.game=editSnapshot.game;options.showMap=editSnapshot.showMap;
+            gameMode.restore(editSnapshot.previousOwner);
+        }
+        if(gameMode.automatic()){options.game=false;gameMode.manual();}
+        editSnapshot=null;undoSnapshot=null;bindKey=0;dockApps.clear();
         main.removeCallbacks(dimButton);
         sync.pause();measureAt=0;
         ((ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).removePrimaryClipChangedListener(copied);
@@ -697,7 +749,6 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         keepAlive=false;ConnectionService.end(this);toast("백그라운드 연결 유지가 허용되지 않았습니다");
         if(!resumed&&!picker)stopManually();
     }
-    void endFromNotification(){if(session!=null)stopManually();}
     private String codecName(){return pendingConfig.hevc?"H.265":"H.264";}
     private String batteryLabel(){
         BatteryManager manager=getSystemService(BatteryManager.class);
@@ -705,22 +756,68 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         int state=manager.getIntProperty(BatteryManager.BATTERY_PROPERTY_STATUS);
         return "폰 "+battery+"  /  태블릿 "+PhoneInfo.battery(level,100,state);
     }
-    private String assess(){
-        return Tuning.assess(session.samples(),pendingConfig.fps,Math.max(remoteWidth,remoteHeight),options.floor);
+    private void resetMeasurement(){
+        measurement=null;session.restartSampling();pressure.reset();
+        measureAt=options.autoMeasure?SystemClock.elapsedRealtime()+15500:0;
+    }
+    private Tuning.Result measure(){
+        return Tuning.measure(session.samples(),pendingConfig.fps,Math.max(remoteWidth,remoteHeight),options.floor);
+    }
+    private DexSession.Config recommendation(Tuning.Result result){
+        if(!result.actionable()||pendingConfig.overlay)return null;
+        DexSession.Config c=new DexSession.Config();
+        c.hevc=!result.compatibility&&pendingConfig.hevc;
+        DisplayProfile.DecoderSupport support=tabletCapabilities.codec(c.hevc);
+        c.width=remoteWidth;c.height=remoteHeight;c.fps=result.fps;
+        if(result.edge<Math.max(remoteWidth,remoteHeight)){
+            int[] fit=DisplayProfile.fit(remoteWidth,remoteHeight,result.edge,c.fps,pendingConfig.decoder,support);
+            if(fit==null||Math.max(fit[0],fit[1])<options.floor)return null;
+            c.width=fit[0];c.height=fit[1];
+        }
+        if(support.decoder(c.width,c.height,c.fps)==null)
+            c.fps=AdaptiveQuality.supportedFps(c.fps,c.width,c.height,support);
+        c.edgeLimit=Math.max(c.width,c.height);
+        c.dpi=Math.max(100,Math.min(640,pendingConfig.dpi*c.edgeLimit/Math.max(remoteWidth,remoteHeight)));
+        c.decoder=support.decoder(c.width,c.height,c.fps);
+        if(c.decoder==null||c.width>4096||c.height>4096||Math.min(c.width,c.height)<240||((c.width|c.height)&1)!=0)return null;
+        c.bitRate=Math.max(1,Math.round(pendingConfig.bitRate/1000000f))*1000000;
+        c.lowLatency=result.compatibility||pendingConfig.lowLatency;
+        c.flex=pendingConfig.flex;c.mirror=pendingConfig.mirror;c.hid=usingHid;c.controller=pendingConfig.controller;
+        c.audio=pendingConfig.audio;
+        return c;
+    }
+    private void applyRecommendation(DexSession.Config c){
+        if(session==null||!session.isReady()||batchBusy||transfers!=null||picker||editing||reduced!=null||profileKey==null){
+            toast("전송이 끝나고 기기가 확인되면 다시 시도하세요");return;
+        }
+        options.quality=DisplayProfile.CUSTOM;
+        if(c.mirror)options.mirrorEdge=Math.max(c.width,c.height);
+        else{options.width=c.width;options.height=c.height;options.dpi=c.dpi;}
+        options.fps=c.fps;options.mbps=c.bitRate/1000000;options.hevc=c.hevc;options.lowLatency=c.lowLatency;
+        if(!c.mirror){options.customResize=c.flex;options.resize=c.flex;}
+        showChoices(options);saveChoices();
+        reduced=c;restoreFull=fullScreen;restoreMute=muted;
+        releaseInputs();forwardInput=false;setTools(false);stop.setEnabled(true);
+        session.stop("추천 설정으로 다시 연결합니다");
     }
     private void performanceMenu(){
-        releaseInputs();dialogOpen=true;
-        String score=measureAt==0?(assessment.isEmpty()?assess():assessment):"측정 중 · 창을 움직이거나 영상을 재생하세요.";
-        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("성능과 배터리")
-            .setMessage(codecName()+" · "+remoteWidth+" × "+remoteHeight+" · 최대 "+pendingConfig.fps+" FPS\n"
-                    +session.performance()+"\n"+batteryLabel()+"\n\n"+score+"\n\n그래프는 최근 60개 표본입니다. 간격과 디코딩은 95백분위(ms)입니다.")
+        Tuning.Result result=measurement!=null?measurement:measure();
+        String score=measureAt!=0?"측정 중 · 창을 움직이거나 영상을 재생하세요.":result.message;
+        DexSession.Config suggested=measureAt==0?recommendation(result):null;
+        String note=suggested==null?"":"\n\n추천 적용 시 "+configLabel(suggested)+"로 다시 연결합니다. 창 위치가 달라질 수 있습니다.";
+        AlertDialog.Builder builder=new AlertDialog.Builder(this).setTitle("성능과 배터리")
+            .setMessage(configLabel(pendingConfig)+"\n표시 "+remoteWidth+" × "+remoteHeight+"\n"
+                    +session.performance()+"\n"+batteryLabel()+"\n\n"+score+note+"\n\n간격과 디코딩은 최근 표본의 95백분위(ms)입니다.")
             .setPositiveButton(options.stats?"그래프 끄기":"그래프 켜기",(d,w)->{
-                options.stats=!options.stats;statsChoice.setChecked(options.stats);saveChoices();refreshStats();
+                options.stats=!options.stats;saveChoices();refreshStats();setupToolbar();
             }).setNeutralButton("15초 재측정",(d,w)->{
-                assessment="";measureAt=SystemClock.elapsedRealtime()+15500;
+                session.restartSampling();measurement=null;measureAt=SystemClock.elapsedRealtime()+15500;
                 toast("15초간 화면을 움직인 뒤 성능에서 결과를 확인하세요");
-            }).setNegativeButton("닫기",null).create();
-        showPanel(dialog);
+            });
+        if(suggested!=null&&profileKey!=null&&transfers==null&&!batchBusy)
+            builder.setNegativeButton("추천 적용",(d,w)->applyRecommendation(suggested));
+        else builder.setNegativeButton("닫기",null);
+        showPanel(builder.create());
     }
     private void showPanel(AlertDialog dialog){
         releaseInputs();dialogOpen=true;activeDialog=dialog;
@@ -728,6 +825,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
             if(activeDialog==dialog){dialogOpen=false;activeDialog=null;if(sessionDisplayed)texture.requestFocus();}
         });
         dialog.show();
+        if(dialog.getWindow()!=null)dialog.getWindow().setBackgroundDrawable(round(PANEL,18));
     }
     private void refreshVideo(){
         if(sessionDisplayed){send(ScrcpyWire.refresh());toast("갤럭시에 새 영상 프레임을 요청했습니다");}
@@ -740,7 +838,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
                 .setNeutralButton("끄기",(d,w)->send(ScrcpyWire.power(false))).setNegativeButton("취소",null).create());
     }
     private void revealControl(){
-        main.removeCallbacks(dimButton);leaveFull.setAlpha(options.opacity/100f);
+        main.removeCallbacks(dimButton);leaveFull.setAlpha(options.hideControl?1f:options.opacity/100f);
         if(options.hideControl)main.postDelayed(dimButton,3500);
     }
     private void positionControl(){
@@ -769,61 +867,191 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
             }
         });
     }
-    private void quickTools(){
-        if(!sessionDisplayed||!fullScreen)return;
-        if(editing)setEditing(false);
-        boolean manage=transfers!=null||scanning!=null;
-        String[] names={"전체 화면 나가기","앱 독","뒤로","홈","게임 매핑","매핑 표시 전환","성능","영상 새로고침","폰 화면",
-                "클립보드","키·연결 설정",manage?"전송 관리":"파일 보내기","연결 종료"};
-        Runnable[] actions={()->setFullScreen(false),this::appDock,()->tapKey(KeyEvent.KEYCODE_BACK),
-                ()->tapKey(KeyEvent.KEYCODE_HOME),this::gameSettings,this::toggleOverlay,this::performanceMenu,
-                this::refreshVideo,this::screenPower,this::clipboardMenu,this::connectionOptions,
-                ()->{if(manage)transferAction();else pickUpload();},this::exitDialog};
-        GridLayout grid=new GridLayout(this);grid.setColumnCount(3);grid.setPadding(dp(8),dp(4),dp(8),dp(4));
-        ScrollView scroll=new ScrollView(this);scroll.addView(grid);
-        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("빠른 도구").setView(scroll).setNegativeButton("닫기",null).create();
-        for(int i=0;i<names.length;i++){
-            final Runnable action=actions[i];
-            Button b=button(names[i],()->{dialog.dismiss();if(sessionDisplayed)action.run();});
-            b.setTextSize(13);b.setPadding(dp(4),dp(4),dp(4),dp(4));b.setMinimumWidth(0);
-            GridLayout.LayoutParams params=new GridLayout.LayoutParams();params.width=0;
-            params.columnSpec=GridLayout.spec(GridLayout.UNDEFINED,1f);params.height=dp(60);grid.addView(b,params);
+    private String toolLabel(ToolLayout item){
+        switch(item){
+            case FULL:return fullScreen?"일반 화면":"전체 화면";
+            case STATS:return options.stats?"성능 · 표시 중":"성능";
+            case FILES:return batchBusy||transfers!=null?"전송 관리":"파일 전송";
+            case PLAY:return "게임 모드 · "+(options.game?"켬":"끔");
+            case MAP:return "키 위치 · "+(options.showMap&&options.game?"표시":"숨김");
+            case SOUND:return !pendingAudio()?"소리 설정":muted?"소리 켜기":"소리 끄기";
+            default:return item.label;
         }
-        showPanel(dialog);
+    }
+    private boolean pendingAudio(){return pendingConfig!=null&&pendingConfig.audio;}
+    private void runTool(ToolLayout item){
+        if(!sessionDisplayed||session==null||!session.isReady())return;
+        if(editing)setEditing(false);
+        switch(item){
+            case FULL:setFullScreen(!fullScreen);break;
+            case DOCK:appDock();break;
+            case BACK:tapKey(KeyEvent.KEYCODE_BACK);break;
+            case HOME:tapKey(KeyEvent.KEYCODE_HOME);break;
+            case RECENT:tapKey(KeyEvent.KEYCODE_APP_SWITCH);break;
+            case PHONE:screenPower();break;
+            case STATS:performanceMenu();break;
+            case REFRESH:refreshVideo();break;
+            case GAME:gameSettings();break;
+            case PLAY:toggleGame();break;
+            case MAP:if(!options.game)toast("게임 모드를 먼저 켜세요");else toggleOverlay();break;
+            case LOOK:toggleLook();break;
+            case LANG:tapKey(KeyEvent.KEYCODE_LANGUAGE_SWITCH);break;
+            case KEYS:send(new byte[]{15});break;
+            case FILES:fileManager();break;
+            case CLIP:clipboardMenu();break;
+            case SOUND:
+                if(!pendingAudio()){toast("고급 설정에서 소리를 선택한 뒤 다시 연결하세요");connectionOptions();return;}
+                muted=!muted;session.mute(muted);updateToolbarLabels();
+                toast(muted?"태블릿 소리 꺼짐":"태블릿 소리 켜짐");break;
+            case SETTINGS:connectionOptions();break;
+        }
+    }
+    private void updateToolbarLabels(){
+        if(toolsBar==null)return;
+        for(int i=0;i<toolsBar.getChildCount();i++){
+            Button b=(Button)toolsBar.getChildAt(i);
+            if(b.getTag() instanceof ToolLayout){
+                ToolLayout item=(ToolLayout)b.getTag();
+                b.setText(toolLabel(item));
+            }
+        }
+    }
+    private void addToolbar(Button b){
+        b.setTextSize(13);b.setSingleLine(true);
+        LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-2,dp(48));
+        p.setMarginEnd(dp(5));toolsBar.addView(b,p);
+    }
+    private void setupToolbar(){
+        toolsBar.removeAllViews();
+        for(ToolLayout item:options.pinned){
+            Button b=button(toolLabel(item),()->runTool(item));b.setTag(item);
+            icon(b,item.icon,ACCENT,18);addToolbar(b);
+        }
+        Button more=button("더보기",this::quickTools);icon(more,"more",ACCENT,18);addToolbar(more);
+        stop=button("연결 종료",this::exitDialog);
+        icon(stop,"end",DANGER,19);paint(stop,0xff382632,DANGER,0);addToolbar(stop);
+        stop.setVisibility(sessionDisplayed?View.GONE:View.VISIBLE);
+        if(!sessionDisplayed)for(int i=0;i<toolsBar.getChildCount()-1;i++)toolsBar.getChildAt(i).setVisibility(View.GONE);
+    }
+    private void toolGroup(LinearLayout panel,String title,Collection<ToolLayout> group,AlertDialog dialog){
+        if(group.isEmpty())return;
+        TextView label=text(title,14,ACCENT);label.setPadding(dp(3),dp(11),0,dp(4));panel.addView(label);
+        int cols=root.getWidth()<dp(500)?2:3;
+        LinearLayout row=null;int index=0;
+        for(ToolLayout item:group){
+            if(index++%cols==0){row=new LinearLayout(this);panel.addView(row);}
+            Button b=button(toolLabel(item),()->{dialog.dismiss();main.post(()->runTool(item));});
+            icon(b,item.icon,ACCENT,17);b.setTextSize(13);
+            LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(0,-2,1);
+            p.setMargins(dp(2),dp(2),dp(2),dp(2));row.addView(b,p);
+        }
+        while(index++%cols!=0)row.addView(new Space(this),new LinearLayout.LayoutParams(0,0,1));
+    }
+    private void quickTools(){
+        if(!sessionDisplayed)return;
+        if(editing)setEditing(false);
+        LinearLayout panel=column();panel.setPadding(dp(16),0,dp(16),dp(8));
+        ScrollView scroll=new ScrollView(this);scroll.addView(panel);
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("빠른 도구").setView(scroll)
+                .setNeutralButton("배치 변경",(d,w)->main.post(this::customizeTools))
+                .setNegativeButton("닫기",null).setPositiveButton("연결 종료",(d,w)->main.post(()->{if(sessionDisplayed)exitDialog();})).create();
+        List<ToolLayout> pinned=Arrays.asList(options.pinned);
+        if(fullScreen)toolGroup(panel,"자주 사용",pinned,dialog);
+        String[] titles={"화면과 탐색","게임과 입력","공유와 설정"};
+        for(int i=0;i<titles.length;i++){
+            ArrayList<ToolLayout> group=new ArrayList<>();
+            for(ToolLayout item:ToolLayout.values())if(item.group==i&&(!fullScreen||!pinned.contains(item)))group.add(item);
+            toolGroup(panel,titles[i],group,dialog);
+        }
+        showPanel(dialog);sizePanel(dialog,610,650);dialog.getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(DANGER);
+    }
+    private void customizeTools(){
+        if(!sessionDisplayed)return;
+        ToolLayout[] choice=options.pinned.clone();
+        String[] names=new String[ToolLayout.values().length];
+        for(ToolLayout item:ToolLayout.values())names[item.ordinal()]=item.label;
+        LinearLayout list=column();list.setPadding(dp(20),dp(6),dp(20),0);
+        list.addView(text("일반 도구 모음과 전체 화면에 공통으로 표시할 6개를 고르세요. 이미 선택한 도구는 두 위치를 맞바꿉니다.",14,MUTED));
+        Button[] rows=new Button[choice.length];
+        Runnable render=()->{
+            for(int i=0;i<rows.length;i++){
+                rows[i].setText((i+1)+"    "+choice[i].label);icon(rows[i],choice[i].icon,ACCENT,19);
+                rows[i].setGravity(Gravity.CENTER_VERTICAL|Gravity.START);
+            }
+        };
+        for(int i=0;i<rows.length;i++){
+            int slot=i;
+            rows[i]=button("",()->subDialog=new AlertDialog.Builder(this).setTitle((slot+1)+"번 도구")
+                    .setSingleChoiceItems(names,choice[slot].ordinal(),(d,id)->{
+                        ToolLayout item=ToolLayout.values()[id];
+                        int old=Arrays.asList(choice).indexOf(item);
+                        if(old>=0)choice[old]=choice[slot];
+                        choice[slot]=item;render.run();d.dismiss();
+                    }).setNegativeButton("취소",null).show());
+            LinearLayout.LayoutParams params=new LinearLayout.LayoutParams(-1,-2);params.topMargin=dp(5);list.addView(rows[i],params);
+        }
+        render.run();
+        ScrollView scroll=new ScrollView(this);scroll.addView(list);
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("빠른 도구 배치").setView(scroll)
+            .setNegativeButton("취소",null).setNeutralButton("기본 배치",null)
+            .setPositiveButton("저장",(d,w)->{options.pinned=choice;setupToolbar();saveChoices();}).create();
+        showPanel(dialog);sizePanel(dialog,480,0);
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v->{
+            System.arraycopy(ToolLayout.defaults(),0,choice,0,choice.length);render.run();
+        });
     }
     private void connectionOptions(){
-        if(!sessionDisplayed)readChoices();
-        LinearLayout card=new LinearLayout(this);card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(20),dp(8),dp(20),dp(8));ScrollView scroll=new ScrollView(this);scroll.addView(card);
-        card.addView(text("영상과 연결",16,ACCENT));
-        CheckBox hevc=checkBox("H.265 우선 · 호환되지 않으면 H.264",options.hevc);
-        card.addView(hevc);
-        card.addView(text("자동 조절 시 긴 변 하한 · 하드웨어와 화면 크기 내에서 적용",13,MUTED));
+        LinearLayout video=column(),input=column(),link=column();
+        video.addView(text("영상과 소리",16,ACCENT));
+        if(sessionDisplayed)video.addView(text("영상 형식·소리·키보드·크기 변경은 다음 연결부터 적용됩니다.",13,MUTED));
+        CheckBox hevc=checkBox("H.265 우선 · 미지원 시 H.264",options.hevc);
+        CheckBox low=checkBox("저지연 디코딩",options.lowLatency);
+        CheckBox audio=checkBox("태블릿에서 갤럭시 소리 재생",options.audio);
+        CheckBox resize=checkBox("창 크기에 맞춰 해상도 변경",options.resize);
+        CheckBox adaptive=checkBox("영상 지연 시 품질 자동 조절",options.adaptive);
+        CheckBox measure=checkBox("연결 후 15초간 성능 측정과 설정 추천",options.autoMeasure);
+        CheckBox stats=checkBox("성능 수치와 그래프 표시",options.stats);
+        video.addView(hevc);video.addView(low);video.addView(audio);
+        if(options.mode==0)video.addView(resize);
+        video.addView(adaptive);
+        video.addView(text("자동 조절 시 긴 변 하한 · 디코더와 화면이 지원하는 범위 내에서 적용",13,MUTED));
         int[] limits={960,1280,1600,1920};
         Spinner floor=spinner(new String[]{"960 px","1280 px","1600 px","1920 px"});
         for(int i=0;i<limits.length;i++)if(limits[i]==options.floor)floor.setSelection(i);
-        card.addView(floor);
-        CheckBox measure=checkBox("연결 후 15초 측정과 설정 추천",options.autoMeasure);
-        CheckBox background=checkBox("다른 앱을 열어도 USB 연결 유지",options.background);
-        card.addView(measure);card.addView(background);
-        card.addView(text("연결 중 알림을 표시합니다. 백그라운드에서는 영상 표시와 클립보드 동기화를 멈춥니다.",13,MUTED));
-        CheckBox clipboard=checkBox("앞에 열려 있을 때 텍스트 양방향 동기화",options.clipSync);
-        card.addView(clipboard);
-        card.addView(text("복사한 텍스트가 상대 기기의 클립보드를 덮어씁니다. 태블릿의 민감 표시 항목은 제외됩니다. 폰의 비밀번호·인증번호는 구별할 수 없습니다.",13,MUTED));
-        card.addView(text("키와 게임",16,ACCENT));
+        video.addView(floor);video.addView(measure);video.addView(stats);
+        input.addView(text("키보드와 게임",16,ACCENT));
+        CheckBox hid=checkBox("물리 키보드로 입력 · UHID",options.hid);
         CheckBox controller=checkBox("USB·블루투스 게임패드 전달 · UHID",options.controller);
         CheckBox auto=checkBox("연결한 앱에 맞춰 게임 프로필 자동 전환",options.autoProfile);
-        card.addView(controller);card.addView(auto);
-        card.addView(button("앱 단축키 설정",this::hotkeyMenu));
-        card.addView(text("전체 화면 빠른 도구",16,ACCENT));
-        CheckBox hide=checkBox("조작하지 않으면 버튼을 흐리게 숨김",options.hideControl);
-        card.addView(hide);
-        int[] opacity={options.opacity};slider(card,"버튼 불투명도",options.opacity,25,100,5,n->opacity[0]=n);
-        if(sessionDisplayed)card.addView(text("코덱 변경은 다음 연결에서 적용됩니다.",13,MUTED));
-        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("키·연결 설정").setView(scroll)
+        input.addView(hid);input.addView(controller);input.addView(auto);
+        input.addView(button("앱 단축키 설정",this::hotkeyMenu));
+        input.addView(text("전체 화면 손잡이",16,ACCENT));
+        CheckBox hide=checkBox("조작하지 않을 때만 불투명도 낮춤",options.hideControl);
+        input.addView(hide);
+        int[] opacity={options.opacity};slider(input,"버튼 불투명도",options.opacity,40,100,5,n->opacity[0]=n);
+        input.addView(text("전체 화면에서 손잡이를 끌어 옮길 수 있습니다. 도구 배치는 더보기에서 바꿉니다.",13,MUTED));
+        link.addView(text("연결 자동화",16,ACCENT));
+        CheckBox quick=checkBox("케이블 연결 시 마지막 설정으로 바로 시작",options.quick);
+        CheckBox reconnect=checkBox("연결이 끊기면 같은 갤럭시에 다시 연결",options.reconnect);
+        link.addView(quick);link.addView(reconnect);
+        link.addView(text("인증과 화면 표시가 끝난 기기에만 적용합니다. 자동 재연결은 최대 3회 시도합니다.",13,MUTED));
+        CheckBox background=checkBox("다른 앱을 열어도 USB 연결 유지",options.background);
+        link.addView(background);
+        link.addView(text("알림을 표시하고, 백그라운드에서 영상 표시와 클립보드 동기화는 멈춥니다.",13,MUTED));
+        CheckBox clipboard=checkBox("앞에 열려 있을 때 텍스트 양방향 동기화",options.clipSync);
+        link.addView(clipboard);
+        link.addView(text("복사한 텍스트가 상대 기기의 클립보드를 덮어씁니다. 태블릿의 민감 표시 항목은 제외됩니다. 폰의 비밀번호·인증번호는 구별할 수 없습니다.",13,MUTED));
+        if(!sessionDisplayed)link.addView(text("저장된 설정은 시작 화면의 연결 안내에서 백업하고 복원할 수 있습니다.",13,MUTED));
+        View view=tabs(new String[]{"영상","입력","연결"},new View[]{video,input,link},0,i->{});
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("고급 설정").setView(view)
                 .setNegativeButton("취소",null).setPositiveButton("적용",(d,w)->{
                     boolean ask=background.isChecked()&&!options.background;
                     options.hevc=hevc.isChecked();options.floor=limits[floor.getSelectedItemPosition()];
+                    options.lowLatency=low.isChecked();options.audio=audio.isChecked();options.hid=hid.isChecked();
+                    options.resize=resize.isChecked();options.stats=stats.isChecked();options.adaptive=adaptive.isChecked();
+                    options.quick=quick.isChecked();options.reconnect=reconnect.isChecked();
+                    if(!options.quick){quickStart.cancel();main.removeCallbacks(startAttached);}
+                    if(!options.reconnect&&retry.waiting()){retry.cancel();main.removeCallbacks(tryReconnect);}
                     options.autoMeasure=measure.isChecked();options.background=background.isChecked();
                     options.clipSync=clipboard.isChecked();options.controller=controller.isChecked();
                     options.autoProfile=auto.isChecked();options.hideControl=hide.isChecked();options.opacity=opacity[0];
@@ -832,13 +1060,14 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
                         requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS},73);
                     if(sessionDisplayed){
                         if(!options.autoMeasure)measureAt=0;
-                        pendingConfig.controller=options.controller;
+                        retry.displayed(profileKey,options.reconnect);pendingConfig.controller=options.controller;
                         controllers.enable(options.controller&&!session.hidFailed());
-                        updateBackground();sync.pause();watchClipboard();revealControl();foregroundApp="";
+                        updateBackground();sync.pause();watchClipboard();revealControl();reconcileGame();
+                        updateToolbarLabels();refreshStats();
                     }
                     updateAdvanced();saveChoices();
                 }).create();
-        showPanel(dialog);
+        showPanel(dialog);sizePanel(dialog,570,656);
     }
     private int modifiers(KeyEvent e){
         return (e.isCtrlPressed()?1:0)|(e.isAltPressed()?2:0)|(e.isShiftPressed()?4:0)|(e.isMetaPressed()?8:0);
@@ -876,7 +1105,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         subDialog=dialog;dialog.show();
     }
     private void updateMap(){
-        if(mapping!=null)mapping.display(gameProfile(),viewport(),sessionDisplayed&&options.showMap&&bindKey==0,editing);
+        if(mapping!=null)mapping.display(gameProfile(),viewport(),sessionDisplayed&&options.game&&options.showMap&&bindKey==0,editing);
     }
     private void setEditing(boolean edit){
         if(edit&&(gameProfile().mapping.isEmpty()&&!gameProfile().stick&&!gameProfile().look)){
@@ -884,70 +1113,127 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         }
         releaseInputs();bindKey=0;editing=edit;
         doneEditing.setVisibility(edit?View.VISIBLE:View.GONE);setTools(!edit);
-        if(edit){toast("표시된 키를 원하는 위치로 끌어 옮기세요");hud.setVisibility(View.GONE);graph.setVisibility(View.GONE);}
-        else{saveChoices();texture.requestFocus();refreshStats();}
+        if(edit){if(editSnapshot==null)editSnapshot=new GameSnapshot();toast("키를 끌어 이동하세요. 뒤로 가면 변경을 취소합니다");hud.setVisibility(View.GONE);graph.setVisibility(View.GONE);}
+        else{rememberChanges();texture.requestFocus();refreshStats();}
         updateMap();
     }
+    private void discardEdit(){
+        if(editSnapshot!=null){editSnapshot.restore();editSnapshot=null;}
+        setEditing(false);toast("위치 변경을 취소했습니다");
+    }
     private void toggleOverlay(){
-        options.showMap=!options.showMap;saveChoices();updateMap();
+        options.showMap=!options.showMap;saveChoices();updateMap();updateToolbarLabels();
         toast(options.showMap?"게임 키 표시 켜짐":"게임 키 표시 꺼짐");
+    }
+    private void reconcileGame(){
+        if(!sessionDisplayed)return;
+        boolean active=gameMode.reconcile(options.games,options.autoProfile,options.game);
+        if(active!=options.game){releaseInputs();options.game=active;connectedStatus();}
+        foregroundApp="";updateMap();
     }
     private void followApp(String name){
         if(!sessionDisplayed||!resumed||editing||dialogOpen||picker||bindKey!=0||!options.autoProfile||name.equals(foregroundApp))return;
         foregroundApp=name;
-        if(options.games.linked(name)>=0){
-            releaseInputs();
-            options.games.activate(name);
-            if(!options.game)autoGame=true;
-            options.game=true;saveChoices();connectedStatus();updateMap();toast("게임 프로필 · "+options.games.name());
-        }else if(autoGame){
-            releaseInputs();autoGame=false;options.game=false;saveChoices();connectedStatus();updateMap();
-        }
+        boolean matched=options.games.linked(name)>=0;
+        if(!matched&&!gameMode.automatic())return;
+        releaseInputs();
+        options.game=gameMode.follow(options.games,name,options.autoProfile,options.game);
+        saveChoices();connectedStatus();updateMap();
+        if(matched)toast("게임 프로필 · "+options.games.name());
     }
     private void launch(String name){
         if(!sessionDisplayed||!StreamOptions.packageName(name))return;
         send(ScrcpyWire.startApp(name));
         main.post(()->{if(sessionDisplayed)followApp(name);});
     }
+    private final Map<String,AppCatalog.App> dockApps=new LinkedHashMap<>();
+    private String appLabel(String id){
+        AppCatalog.App app=dockApps.get(id);
+        return app==null?id:app.label;
+    }
+    private void appIcon(TextView view,AppCatalog.App app){
+        if(app==null||app.icon==null){icon(view,"apps",ACCENT,26);return;}
+        android.graphics.drawable.BitmapDrawable drawable=new android.graphics.drawable.BitmapDrawable(getResources(),app.icon);
+        drawable.setBounds(0,0,dp(34),dp(34));view.setCompoundDrawablePadding(dp(12));
+        view.setCompoundDrawablesRelative(drawable,null,null,null);
+    }
+    private void loadApps(AlertDialog dialog,boolean refresh,Runnable ready){
+        DexSession owner=session;
+        owner.applications(refresh,apps->ui(()->{
+            if(owner!=session||!sessionDisplayed)return;
+            dockApps.clear();for(AppCatalog.App app:apps)dockApps.put(app.id,app);
+            if(dialog.isShowing())ready.run();
+        }));
+    }
     private void appDock(){
         if(!sessionDisplayed)return;
-        LinearLayout card=new LinearLayout(this);card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(14),dp(6),dp(14),dp(8));
+        LinearLayout card=column();card.setPadding(dp(16),dp(6),dp(16),dp(12));
         ScrollView scroll=new ScrollView(this);scroll.addView(card);
-        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("갤럭시 앱 독").setView(scroll).setNegativeButton("닫기",null).create();
-        card.addView(text("연결할 때 실행  ·  "+(options.startup.isEmpty()?"없음":options.startup),14,ACCENT));
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("갤럭시 앱 독").setView(scroll)
+                .setNeutralButton("목록 새로고침",null).setNegativeButton("닫기",null).create();
+        Button all=button("앱 이름으로 검색하고 실행",()->{dialog.dismiss();chooseApp(0);});
+        icon(all,"apps",ACCENT,20);card.addView(all);
+        card.addView(text("즐겨찾기",15,ACCENT));
+        LinearLayout favorites=column();card.addView(favorites);
+        card.addView(button("즐겨찾기 추가",()->{dialog.dismiss();chooseApp(2);}));
+        TextView startup=text("",15,ACCENT);card.addView(startup);
         card.addView(button("연결할 때 실행할 앱 선택",()->{dialog.dismiss();chooseApp(1);}));
         if(!options.startup.isEmpty())card.addView(button("자동 실행 해제",()->{
             options.startup="";saveChoices();dialog.dismiss();appDock();
         }));
-        card.addView(text("즐겨찾기",15,ACCENT));
-        if(options.favorites.isEmpty())card.addView(text("아래에서 앱을 추가하면 여기서 바로 실행할 수 있습니다.",14,MUTED));
-        for(String name:options.favorites){
-            LinearLayout row=new LinearLayout(this);card.addView(row);
-            row.addView(button(name,()->{dialog.dismiss();launch(name);}),new LinearLayout.LayoutParams(0,-2,1));
-            row.addView(button("제거",()->{options.favorites.remove(name);saveChoices();dialog.dismiss();appDock();}));
-        }
-        card.addView(button("즐겨찾기 추가",()->{dialog.dismiss();chooseApp(2);}));
-        card.addView(button("전체 앱에서 실행",()->{dialog.dismiss();chooseApp(0);}));
-        showPanel(dialog);
+        Runnable update=()->{
+            startup.setText("연결할 때 실행  ·  "+(options.startup.isEmpty()?"없음":appLabel(options.startup)));
+            favorites.removeAllViews();
+            if(options.favorites.isEmpty())favorites.addView(text("앱을 추가하면 여기에서 바로 실행할 수 있습니다.",14,MUTED));
+            for(String name:options.favorites){
+                LinearLayout row=new LinearLayout(this);row.setPadding(0,dp(3),0,dp(3));favorites.addView(row);
+                Button launch=button(appLabel(name),()->{dialog.dismiss();launch(name);});
+                appIcon(launch,dockApps.get(name));launch.setGravity(Gravity.CENTER_VERTICAL|Gravity.START);
+                launch.setTooltipText(name);row.addView(launch,new LinearLayout.LayoutParams(0,-2,1));
+                Button remove=button("제거",()->{options.favorites.remove(name);saveChoices();dialog.dismiss();appDock();});
+                paint(remove,PANEL,MUTED,0);row.addView(remove);
+            }
+        };
+        update.run();showPanel(dialog);sizePanel(dialog,520,0);
+        if(!options.startup.isEmpty()||!options.favorites.isEmpty())loadApps(dialog,false,update);
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v->{
+            v.setEnabled(false);loadApps(dialog,true,()->{v.setEnabled(true);update.run();toast("앱 목록 "+dockApps.size()+"개");});
+        });
     }
     private void chooseApp(int action){
         if(!sessionDisplayed)return;
         String[] titles={"앱 실행","연결 시 자동 실행","즐겨찾기 추가","게임 프로필에 앱 연결"};
-        LinearLayout card=new LinearLayout(this);card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(16),dp(6),dp(16),dp(4));
-        EditText search=new EditText(this);search.setHint("패키지 이름 검색 또는 입력");search.setSingleLine(true);card.addView(search);
-        TextView hint=text("갤럭시 앱 목록을 읽는 중…",13,MUTED);card.addView(hint);
-        ListView list=new ListView(this);card.addView(list,new LinearLayout.LayoutParams(-1,0,1));
-        ArrayAdapter<String> adapter=new ArrayAdapter<>(this,android.R.layout.simple_list_item_1,new ArrayList<>());
+        LinearLayout card=column();card.setPadding(dp(16),dp(6),dp(16),dp(4));
+        EditText search=new EditText(this);search.setHint("앱 이름 또는 패키지명");search.setSingleLine(true);card.addView(search);
+        TextView hint=text("갤럭시에서 앱 이름과 아이콘을 읽는 중…",13,MUTED);card.addView(hint);
+        ListView list=new ListView(this);list.setDividerHeight(0);card.addView(list,new LinearLayout.LayoutParams(-1,0,1));
+        List<AppCatalog.App> matches=new ArrayList<>();
+        BaseAdapter adapter=new BaseAdapter(){
+            @Override public int getCount(){return matches.size();}
+            @Override public AppCatalog.App getItem(int i){return matches.get(i);}
+            @Override public long getItemId(int i){return i;}
+            @Override public View getView(int index,View previous,ViewGroup parent){
+                AppCatalog.App app=matches.get(index);
+                TextView item=previous instanceof TextView?(TextView)previous:text("",16,INK);
+                item.setGravity(Gravity.CENTER_VERTICAL);item.setPadding(dp(8),dp(10),dp(5),dp(10));item.setMinHeight(dp(56));
+                android.text.SpannableStringBuilder label=new android.text.SpannableStringBuilder(app.label);
+                if(!app.label.equals(app.id)){
+                    int start=label.length();label.append("\n").append(app.id);
+                    label.setSpan(new android.text.style.RelativeSizeSpan(.77f),start,label.length(),0);
+                    label.setSpan(new android.text.style.ForegroundColorSpan(MUTED),start,label.length(),0);
+                }
+                item.setText(label);appIcon(item,app);return item;
+            }
+        };
         list.setAdapter(adapter);
         AlertDialog dialog=new AlertDialog.Builder(this).setTitle(titles[action]).setView(card)
-                .setPositiveButton("입력값 사용",null).setNegativeButton("닫기",null).create();
-        final List<String> all=new ArrayList<>();
+                .setPositiveButton("패키지 직접 사용",null).setNegativeButton("닫기",null).create();
         Runnable filter=()->{
             String term=search.getText().toString().trim().toLowerCase(Locale.ROOT);
-            adapter.clear();for(String id:all)if(id.toLowerCase(Locale.ROOT).contains(term))adapter.add(id);
-            hint.setText("검색 결과 "+adapter.getCount()+"개 · 앱 패키지를 직접 입력할 수도 있습니다");
+            matches.clear();
+            for(AppCatalog.App app:dockApps.values())if(app.matches(term))matches.add(app);
+            adapter.notifyDataSetChanged();
+            hint.setText(dockApps.isEmpty()?"앱 목록을 읽을 수 없습니다. 패키지명을 직접 입력할 수 있습니다.":"검색 결과 "+matches.size()+"개");
         };
         search.addTextChangedListener(new android.text.TextWatcher(){
             public void beforeTextChanged(CharSequence s,int start,int count,int after){}
@@ -959,16 +1245,16 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
             try{
                 if(action==1)options.startup=id;
                 if(action==2)options.favorites.add(id);
-                if(action==3){options.games.link(id);foregroundApp="";}
+                if(action==3){GameSnapshot before=new GameSnapshot();options.games.link(id);reconcileGame();if(before.changed())undoSnapshot=before;}
                 saveChoices();dialog.dismiss();
                 if(action==0)launch(id);else if(action==3)gameSettings();else appDock();
             }catch(IllegalArgumentException e){toast(e.getMessage());}
         };
-        list.setOnItemClickListener((p,v,i,l)->accept.accept(adapter.getItem(i)));
+        list.setOnItemClickListener((p,v,i,l)->accept.accept(matches.get(i).id));
         showPanel(dialog);
-        dialog.getWindow().setLayout(Math.min(dp(560),getResources().getDisplayMetrics().widthPixels),Math.round(getResources().getDisplayMetrics().heightPixels*.84f));
+        sizePanel(dialog,560,570);
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->accept.accept(search.getText().toString().trim()));
-        session.applications(names->ui(()->{if(dialog.isShowing()){all.addAll(names);filter.run();}}));
+        loadApps(dialog,false,filter);
     }
     private boolean syncActive(){
         return options.clipSync&&resumed&&hasWindowFocus()&&!dialogOpen&&!picker&&sessionDisplayed&&session!=null&&session.isReady();
@@ -997,7 +1283,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         if(session!=null)session.stop("사용자가 연결을 종료했습니다");
     }
     private void setFullScreen(boolean enabled){
-        fullScreen=enabled;
+        fullScreen=enabled;updateToolbarLabels();
         int show=enabled?View.GONE:View.VISIBLE;
         title.setVisibility(show);status.setVisibility(show);toolbarFrame.setVisibility(show);
         leaveFull.setVisibility(enabled?View.VISIBLE:View.GONE);
@@ -1030,7 +1316,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     private GameProfiles.Profile gameProfile(){return options.games.current();}
     private void toggleGame(){
         if(!sessionDisplayed||session==null||!session.isReady())return;
-        releaseInputs();bindKey=0;autoGame=false;options.game=!options.game;saveChoices();connectedStatus();
+        releaseInputs();bindKey=0;gameMode.manual();options.game=!options.game;saveChoices();connectedStatus();updateMap();
         toast(options.game?"게임 매핑 켜짐 · "+options.games.name():"게임 매핑 꺼짐 · 일반 키보드");
         texture.requestFocus();
     }
@@ -1074,114 +1360,198 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         }
         return true;
     }
-    private void profileDialog(boolean create){
+    private LinearLayout column(){
+        LinearLayout c=new LinearLayout(this);c.setOrientation(LinearLayout.VERTICAL);return c;
+    }
+    private View tabs(String[] labels,View[] contents,int selected,java.util.function.IntConsumer onTab){
+        LinearLayout frame=column(),buttons=new LinearLayout(this);
+        buttons.setPadding(dp(4),dp(4),dp(4),dp(4));buttons.setBackground(round(BG,14));
+        Button[] choices=new Button[labels.length];
+        ScrollView scroller=new ScrollView(this);LinearLayout pages=column();
+        for(View content:contents){pages.addView(content);content.setVisibility(View.GONE);}
+        scroller.addView(pages);
+        java.util.function.IntConsumer select=n->{
+            for(int i=0;i<choices.length;i++){
+                choices[i].setSelected(i==n);
+                choices[i].setTextColor(i==n?BG:INK);
+                choices[i].setBackground(round(i==n?ACCENT:Color.TRANSPARENT,11));
+                contents[i].setVisibility(i==n?View.VISIBLE:View.GONE);
+            }
+            scroller.scrollTo(0,0);onTab.accept(n);
+        };
+        for(int i=0;i<labels.length;i++){
+            int idx=i;choices[i]=button(labels[i],()->select.accept(idx));
+            choices[i].setTextSize(14);choices[i].setPadding(dp(2),dp(4),dp(2),dp(4));
+            choices[i].setMinWidth(0);choices[i].setMinimumWidth(0);
+            buttons.addView(choices[i],new LinearLayout.LayoutParams(0,-2,1));
+        }
+        frame.setPadding(dp(16),dp(6),dp(16),0);frame.addView(buttons);
+        frame.addView(scroller,new LinearLayout.LayoutParams(-1,0,1));
+        select.accept(selected);return frame;
+    }
+    private void sizePanel(AlertDialog d,int width,int height){
+        Window w=d.getWindow();if(w==null)return;
+        w.setBackgroundDrawable(round(PANEL,20));
+        int maxW=root.getWidth()>0?root.getWidth():getResources().getDisplayMetrics().widthPixels;
+        int maxH=root.getHeight()>0?root.getHeight():getResources().getDisplayMetrics().heightPixels;
+        w.setLayout(Math.min(dp(width),maxW-dp(24)),WindowManager.LayoutParams.WRAP_CONTENT);
+        if(height>0){
+            View custom=w.findViewById(android.R.id.custom);
+            if(custom!=null){
+                ViewGroup.LayoutParams p=custom.getLayoutParams();
+                p.height=Math.max(dp(140),Math.min(dp(height-120),Math.round(maxH*.88f)-dp(115)));
+                custom.setLayoutParams(p);
+            }
+        }
+    }
+    private void profileDialog(int operation){
         EditText name=new EditText(this);name.setSingleLine(true);name.setHint("게임 이름");
-        if(!create){name.setText(options.games.name());name.selectAll();}
-        AlertDialog dialog=new AlertDialog.Builder(this).setTitle(create?"게임 프로필 추가":"이름 변경")
+        if(operation==2)name.setHint("복제할 프로필의 새 이름");
+        if(operation==1){name.setText(options.games.name());name.selectAll();}
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle(new String[]{"게임 프로필 추가","이름 변경","프로필 복제"}[operation])
                 .setView(name).setPositiveButton("저장",null).setNegativeButton("취소",null).create();
         subDialog=dialog;dialog.setOnDismissListener(d->{if(subDialog==dialog)subDialog=null;});
         dialog.show();
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
             try{
-                if(create)options.games.create(name.getText().toString());
+                if(operation==0)options.games.create(name.getText().toString());
+                else if(operation==2)options.games.duplicate(name.getText().toString());
                 else options.games.rename(name.getText().toString());
-                dialog.dismiss();reopenGameSettings();
+                dialog.dismiss();reconcileGame();reopenGameSettings();
             }catch(IllegalArgumentException e){name.setError(e.getMessage());}
         });
     }
     private void reopenGameSettings(){
         if(activeDialog!=null){activeDialog.setOnDismissListener(null);activeDialog.dismiss();activeDialog=null;}
-        saveChoices();gameSettings();
+        openGameSettings();
+    }
+    private int gamePage;
+    private GameSnapshot editSnapshot,undoSnapshot;
+    private final class GameSnapshot {
+        final String games=options.games.encode();
+        final boolean game=options.game,showMap=options.showMap;
+        final String previousOwner=gameMode.owner();
+        void restore(){
+            releaseInputs();bindKey=0;
+            options.games.restore(games);options.games.aspect(remoteWidth,remoteHeight);
+            options.game=game;options.showMap=showMap;gameMode.restore(previousOwner);
+            options.shortcuts.protectLegacy(options.games.mappedKeys());
+            reconcileGame();saveChoices();updateMap();connectedStatus();
+        }
+        boolean changed(){return game!=options.game||showMap!=options.showMap||!games.equals(options.games.encode());}
     }
     private void gameSettings(){
+        editSnapshot=new GameSnapshot();gamePage=0;openGameSettings();
+    }
+    private void rememberChanges(){
+        if(editSnapshot!=null&&editSnapshot.changed())undoSnapshot=editSnapshot;
+        editSnapshot=null;
+        saveChoices();
+    }
+    private void openGameSettings(){
         if(session==null||!session.isReady())return;
         releaseInputs();bindKey=0;dialogOpen=true;
         GameProfiles.Profile p=gameProfile();
-        LinearLayout card=new LinearLayout(this);card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(20),dp(8),dp(20),dp(8));ScrollView scroll=new ScrollView(this);scroll.addView(card);
+        LinearLayout card=column(),keys=column(),mousePage=column(),stickPage=column();
+        CheckBox game=checkBox("게임 매핑 사용 · "+shortcut(Hotkeys.GAME),options.game);card.addView(game);
+        game.setOnCheckedChangeListener((v,on)->{gameMode.manual();options.game=on;updateMap();});
+        card.addView(text("이 갤럭시의 게임 프로필",14,ACCENT));
         Spinner profile=spinner(options.games.names());profile.setSelection(options.games.index());card.addView(profile);
         profile.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener(){
             public void onItemSelected(AdapterView<?> parent,View item,int index,long id){
                 if(p!=gameProfile()||!profile.isAttachedToWindow()||index==options.games.index())return;
-                options.games.select(index);reopenGameSettings();
+                options.games.select(index);reconcileGame();reopenGameSettings();
             }
             public void onNothingSelected(AdapterView<?> parent){}
         });
         LinearLayout actions=new LinearLayout(this);card.addView(actions);
-        actions.addView(button("추가",()->profileDialog(true)),new LinearLayout.LayoutParams(0,-2,1));
-        actions.addView(button("이름 변경",()->profileDialog(false)),new LinearLayout.LayoutParams(0,-2,1));
+        actions.addView(button("추가",()->profileDialog(0)),new LinearLayout.LayoutParams(0,-2,1));
+        actions.addView(button("이름 변경",()->profileDialog(1)),new LinearLayout.LayoutParams(0,-2,1));
+        actions.addView(button("복제",()->profileDialog(2)),new LinearLayout.LayoutParams(0,-2,1));
         Button remove=button("삭제",()->{
             subDialog=new AlertDialog.Builder(this).setMessage("‘"+options.games.name()+"’ 프로필과 키 지정을 삭제할까요?")
                 .setNegativeButton("취소",null).setPositiveButton("삭제",(d,w)->{
-                    options.games.deleteCurrent();reopenGameSettings();
+                    options.games.deleteCurrent();reconcileGame();reopenGameSettings();
                 }).show();
         });
         remove.setEnabled(options.games.names().length>1);actions.addView(remove,new LinearLayout.LayoutParams(0,-2,1));
-        card.addView(button("앱 연결  ·  "+(p.app().isEmpty()?"없음":p.app()),()->{activeDialog.dismiss();chooseApp(3);}));
-        if(!p.app().isEmpty())card.addView(button("앱 연결 해제",()->{options.games.link("");reopenGameSettings();}));
+        card.addView(button("앱 연결  ·  "+(p.app().isEmpty()?"없음":appLabel(p.app())),()->{activeDialog.dismiss();chooseApp(3);}));
+        if(!p.app().isEmpty())card.addView(button("앱 연결 해제",()->{options.games.link("");reconcileGame();reopenGameSettings();}));
         LinearLayout files=new LinearLayout(this);card.addView(files);
         files.addView(button("프로필 내보내기",()->profileFile(true)),new LinearLayout.LayoutParams(0,-2,1));
         files.addView(button("가져오기",()->profileFile(false)),new LinearLayout.LayoutParams(0,-2,1));
-        card.addView(button("게임 화면에서 키 위치 끌어 편집",()->{activeDialog.dismiss();setEditing(true);}));
-        CheckBox overlay=checkBox("게임 화면에 키 표시",options.showMap);card.addView(overlay);
+        if(undoSnapshot!=null)card.addView(button("이전 변경 되돌리기",()->{
+            GameSnapshot before=undoSnapshot;undoSnapshot=null;before.restore();editSnapshot=new GameSnapshot();reopenGameSettings();
+        }));
+        card.addView(text("복제한 프로필은 앱 연결 없이 저장됩니다. 키 위치와 감도는 그대로 복사됩니다.",13,MUTED));
+        keys.addView(text("터치 위치와 키 · "+options.games.name(),15,ACCENT));
+        keys.addView(button("게임 화면에서 키 위치 끌어 편집",()->{activeDialog.dismiss();setEditing(true);}));
+        CheckBox overlay=checkBox("게임 화면에 키 표시",options.showMap);keys.addView(overlay);
         overlay.setOnCheckedChangeListener((v,on)->{options.showMap=on;updateMap();});
-        CheckBox game=checkBox("게임 매핑 사용 · "+shortcut(Hotkeys.GAME),options.game);card.addView(game);
-        game.setOnCheckedChangeListener((v,on)->{autoGame=false;options.game=on;});
-        CheckBox mouse=checkBox("왼쪽 클릭과 드래그를 터치로 전송",p.mouseTouch);card.addView(mouse);
+        CheckBox mouse=checkBox("왼쪽 클릭과 드래그를 터치로 전송",p.mouseTouch);mousePage.addView(mouse);
         mouse.setOnCheckedChangeListener((v,on)->p.mouseTouch=on);
-        CheckBox stick=checkBox("WASD 가상 조이스틱",p.stick);card.addView(stick);
-        stick.setOnCheckedChangeListener((v,on)->{p.stick=on;if(on)game.setChecked(true);});
-        card.addView(button("이동 중심 지정  ·  "+percent(p.anchorX,p.anchorY),()->{
-            stick.setChecked(true);beginBinding(STICK_CENTER,"가상 조이스틱 중심");
+        CheckBox stick=checkBox("WASD 가상 조이스틱",p.stick);stickPage.addView(stick);
+        stick.setOnCheckedChangeListener((v,on)->{
+            if(on&&!allowStick()){v.setChecked(false);return;}
+            p.stick=on;if(on)game.setChecked(true);
+        });
+        stickPage.addView(button("이동 중심 지정  ·  "+percent(p.anchorX,p.anchorY),()->{
+            if(allowStick())beginBinding(STICK_CENTER,"가상 조이스틱 중심");
         }));
-        slider(card,"조이스틱 반경",p.radius,2,30,1,n->p.radius=n);
-        CheckBox look=checkBox("마우스 시점 · 잠금 "+shortcut(Hotkeys.LOOK)+" / 해제 "+shortcut(Hotkeys.UNLOCK),p.look);card.addView(look);
+        slider(stickPage,"조이스틱 반경",p.radius,2,30,1,n->p.radius=n);
+        CheckBox look=checkBox("마우스 시점 · 잠금 "+shortcut(Hotkeys.LOOK)+" / 해제 "+shortcut(Hotkeys.UNLOCK),p.look);mousePage.addView(look);
         look.setOnCheckedChangeListener((v,on)->{p.look=on;if(on)game.setChecked(true);});
-        card.addView(button("시점 중심 지정  ·  "+percent(p.lookX,p.lookY),()->{
-            look.setChecked(true);beginBinding(LOOK_CENTER,"마우스 시점 중심");
+        mousePage.addView(button("시점 중심 지정  ·  "+percent(p.lookX,p.lookY),()->{
+            beginBinding(LOOK_CENTER,"마우스 시점 중심");
         }));
-        slider(card,"가로 감도",p.sensitivity,10,400,5,n->p.sensitivity=n);
-        slider(card,"세로 감도",p.sensitivityY,10,400,5,n->p.sensitivityY=n);
-        slider(card,"마우스 가속",p.acceleration,0,100,5,n->p.acceleration=n);
-        CheckBox x=checkBox("좌우 반전",p.invertX),y=checkBox("상하 반전",p.invertY);card.addView(x);card.addView(y);
+        slider(mousePage,"가로 감도",p.sensitivity,10,400,5,n->p.sensitivity=n);
+        slider(mousePage,"세로 감도",p.sensitivityY,10,400,5,n->p.sensitivityY=n);
+        slider(mousePage,"마우스 가속",p.acceleration,0,100,5,n->p.acceleration=n);
+        CheckBox x=checkBox("좌우 반전",p.invertX),y=checkBox("상하 반전",p.invertY);mousePage.addView(x);mousePage.addView(y);
         x.setOnCheckedChangeListener((v,on)->p.invertX=on);y.setOnCheckedChangeListener((v,on)->p.invertY=on);
-        card.addView(text("움직임을 제어할 게임 화면의 중심을 지정하세요. WASD 이동을 켜면 해당 키의 고정 터치보다 먼저 적용됩니다.",14,MUTED));
-        Button capture=button("키 지정 시작",()->{});card.addView(capture);
+        stickPage.addView(text("움직임을 제어할 게임 화면의 중심을 지정하세요. WASD 이동을 켜면 해당 키의 고정 터치보다 먼저 적용됩니다.",14,MUTED));
+        Button capture=button("키 지정 시작",()->{});keys.addView(capture);
         final boolean[] listening={false};
         capture.setOnClickListener(v->{listening[0]=true;capture.setText("연결할 키를 누르세요 · Esc 취소");});
-        LinearLayout mouseRow=new LinearLayout(this);card.addView(mouseRow);
+        LinearLayout mouseRow=new LinearLayout(this);keys.addView(mouseRow);
         for(int button:new int[]{1,2,4}){
             int code=BUTTON_CODE+button;
             mouseRow.addView(button(bindingName(code),()->beginBinding(code,bindingName(code))),new LinearLayout.LayoutParams(0,-2,1));
         }
-        card.addView(text("고정 위치를 지정하면 누르고 있는 동안 그 자리가 눌립니다. 같은 키를 지정하면 위치를 바꿀 수 있습니다.",14,MUTED));
-        LinearLayout entries=new LinearLayout(this);entries.setOrientation(LinearLayout.VERTICAL);card.addView(entries);
+        keys.addView(text("고정 위치를 지정하면 누르고 있는 동안 그 자리가 눌립니다. 같은 키를 지정하면 위치를 바꿀 수 있습니다.",14,MUTED));
+        LinearLayout entries=new LinearLayout(this);entries.setOrientation(LinearLayout.VERTICAL);keys.addView(entries);
         for(Map.Entry<Integer,int[]> entry:p.mapping.entrySet()){
             int key=entry.getKey();int[] point=entry.getValue();
             Button row=button(bindingName(key)+"  ·  "+percent(point[0],point[1])+"  ·  삭제",()->{});
             row.setOnClickListener(v->{p.mapping.remove(key);entries.removeView(row);saveChoices();});
             entries.addView(row);
         }
-        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("게임 프로필과 조작").setView(scroll)
+        View panel=tabs(new String[]{"프로필","키 매핑","마우스","조이스틱"},new View[]{card,keys,mousePage,stickPage},
+                gamePage,n->{gamePage=n;listening[0]=false;capture.setText("키 지정 시작");});
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("게임 조작  ·  "+options.games.name()).setView(panel)
+                .setNegativeButton("변경 취소",(d,w)->{if(editSnapshot!=null){editSnapshot.restore();editSnapshot=null;}})
                 .setPositiveButton("완료",null).create();
         activeDialog=dialog;
         dialog.setOnDismissListener(d->{
             if(activeDialog!=dialog)return;
-            dialogOpen=false;activeDialog=null;saveChoices();updateMap();texture.requestFocus();
+            dialogOpen=false;activeDialog=null;
+            if(bindKey==0&&!editing)rememberChanges();
+            updateMap();texture.requestFocus();
             if(bindKey==0&&sessionDisplayed)connectedStatus();
         });
+        dialog.setOnCancelListener(d->{if(sessionDisplayed&&editSnapshot!=null){editSnapshot.restore();editSnapshot=null;}});
         dialog.setOnKeyListener((d,key,event)->{
             if(!listening[0]||event.getAction()!=KeyEvent.ACTION_DOWN)return false;
             if(key==KeyEvent.KEYCODE_ESCAPE||key==KeyEvent.KEYCODE_BACK){
                 listening[0]=false;capture.setText("키 지정 시작");return true;
             }
-            if(options.shortcuts.resolve(key,0)>=0){toast("앱 단축키와 겹칩니다. 키·연결 설정에서 변경하세요");return true;}
+            if(options.shortcuts.resolve(key,0)>=0){toast("앱 단축키와 겹칩니다. 고급 설정의 입력 탭에서 변경하세요");return true;}
             if(p.stick&&GamePad.movementKey(key)){toast("WASD 고정 위치를 지정하려면 조이스틱을 먼저 꺼 주세요");return true;}
             if(key<=0||key==KeyEvent.KEYCODE_POWER||key==KeyEvent.KEYCODE_VOLUME_UP||key==KeyEvent.KEYCODE_VOLUME_DOWN
                     ||KeyEvent.isModifierKey(key)||event.getRepeatCount()>0)return true;
             beginBinding(key,bindingName(key));return true;
         });
-        dialog.show();
+        dialog.show();sizePanel(dialog,610,580);
     }
     private String percent(int x,int y){return String.format(Locale.ROOT,"%.2f%%, %.2f%%",x/100d,y/100d);}
     private void slider(LinearLayout card,String name,int value,int min,int max,int step,java.util.function.IntConsumer save){
@@ -1196,8 +1566,14 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         });
         card.addView(slider);
     }
+    private boolean allowStick(){
+        for(int key:new int[]{51,29,47,32})if(options.shortcuts.resolve(key,0)>=0){
+            toast(bindingName(key)+" 키가 앱 단축키입니다. 단축키를 먼저 변경하세요");return false;
+        }
+        return true;
+    }
     private void beginBinding(int code,String label){
-        options.game=true;bindKey=code;
+        bindKey=code;
         if(activeDialog!=null)activeDialog.dismiss();
         status.setText(label+" · 게임 화면에서 위치를 누르세요");
         toast(label+" · 화면을 누르면 저장됩니다. 뒤로 가면 취소됩니다");
@@ -1205,10 +1581,11 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     private void recordBinding(int[] point){
         int x=GameProfiles.unit(point[0],remoteWidth),y=GameProfiles.unit(point[1],remoteHeight);
         GameProfiles.Profile p=gameProfile();
-        if(bindKey==STICK_CENTER){p.anchorX=x;p.anchorY=y;}
-        else if(bindKey==LOOK_CENTER){p.lookX=x;p.lookY=y;}
+        options.game=true;
+        if(bindKey==STICK_CENTER){p.stick=true;p.anchorX=x;p.anchorY=y;}
+        else if(bindKey==LOOK_CENTER){p.look=true;p.lookX=x;p.lookY=y;}
         else p.mapping.put(bindKey,new int[]{x,y});
-        bindKey=0;saveChoices();updateMap();status.setText("터치 위치 저장 완료 · "+percent(x,y));
+        bindKey=0;rememberChanges();updateMap();status.setText("터치 위치 저장 완료 · "+percent(x,y));
     }
     private boolean mappedButton(int code,boolean down){
         int[] location=gameProfile().mapping.get(code);
@@ -1241,14 +1618,14 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     }
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
         int code=event.getKeyCode();
-        if(editing&&code==KeyEvent.KEYCODE_ESCAPE){if(event.getAction()==KeyEvent.ACTION_UP)setEditing(false);return true;}
+        if(editing&&code==KeyEvent.KEYCODE_ESCAPE){if(event.getAction()==KeyEvent.ACTION_UP)discardEdit();return true;}
         if(canControl()&&event.getDeviceId()!=-1) {
             if(code==KeyEvent.KEYCODE_VOLUME_UP||code==KeyEvent.KEYCODE_VOLUME_DOWN||code==KeyEvent.KEYCODE_POWER) return super.dispatchKeyEvent(event);
             if(controllers.key(event))return true;
             if(event.getAction()==KeyEvent.ACTION_DOWN||event.getAction()==KeyEvent.ACTION_UP) {
                 boolean down=event.getAction()==KeyEvent.ACTION_DOWN;
                 if(bindKey!=0&&down&&(code==KeyEvent.KEYCODE_ESCAPE||code==KeyEvent.KEYCODE_BACK)){
-                    bindKey=0;updateMap();connectedStatus();toast("위치 지정 취소");return true;
+                    bindKey=0;rememberChanges();updateMap();connectedStatus();toast("위치 지정 취소");return true;
                 }
                 if(down&&event.getRepeatCount()==0){
                     int action=options.shortcuts.resolve(code,modifiers(event));
@@ -1414,6 +1791,74 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         try{send(ScrcpyWire.setClipboard(value.toString(),insert));texture.requestFocus();}
         catch(IllegalArgumentException e){toast(e.getMessage());}
     }
+    private void backupMenu(){
+        if(busy||picker)return;
+        showPanel(new AlertDialog.Builder(this).setTitle("전체 설정 백업 및 복원")
+            .setMessage("현재 시작 설정과 폰별 영상·입력·연결 옵션, 도구 배치, 게임 프로필, 즐겨찾기를 파일로 저장합니다.\n\n"
+                    +"USB 인증 키와 화면 복구 기록은 제외합니다. 백업은 암호화되지 않으며 앱 이름과 기기 식별용 해시가 들어 있습니다.")
+            .setPositiveButton("백업 저장",(d,w)->backupPicker(true))
+            .setNeutralButton("파일로 복원",(d,w)->backupPicker(false)).setNegativeButton("닫기",null).create());
+    }
+    private void backupPicker(boolean export){
+        if(busy||picker)return;
+        cancelReconnect();
+        Intent intent=new Intent(export?Intent.ACTION_CREATE_DOCUMENT:Intent.ACTION_OPEN_DOCUMENT)
+                .setType(export?"application/json":"*/*").addCategory(Intent.CATEGORY_OPENABLE);
+        if(export)intent.putExtra(Intent.EXTRA_TITLE,"DeXTablet-settings.json");
+        picker=true;
+        try{startActivityForResult(intent,export?BACKUP:RESTORE);}
+        catch(ActivityNotFoundException missing){picker=false;toast("파일 선택 앱이 없습니다");}
+    }
+    private void backupResult(Uri uri,boolean export){
+        if(uri==null||!"content".equals(uri.getScheme())||busy)return;
+        final org.json.JSONObject current;
+        try{current=SettingsBackup.encode(options);}
+        catch(org.json.JSONException e){toast("현재 설정을 읽을 수 없습니다");return;}
+        AlertDialog wait=working(export?"설정 백업 중":"백업 확인 중");
+        documents.execute(()->{
+            try{
+                if(export){
+                    try(OutputStream out=getContentResolver().openOutputStream(uri,"wt")){
+                        if(out==null)throw new IOException("파일을 만들 수 없습니다");
+                        SettingsBackup.export(this,current,out);
+                    }
+                    ui(()->{wait.dismiss();toast("전체 설정을 저장했습니다");});return;
+                }
+                SettingsBackup data;
+                try(InputStream in=getContentResolver().openInputStream(uri)){
+                    if(in==null)throw new IOException("파일을 열 수 없습니다");
+                    data=SettingsBackup.read(in);
+                }
+                String summary=data.preview(this);
+                ui(()->{
+                    wait.dismiss();
+                    if(busy||picker)return;
+                    showPanel(new AlertDialog.Builder(this).setTitle("전체 설정을 복원할까요?").setMessage(summary)
+                            .setNegativeButton("취소",null).setPositiveButton("복원",(d,w)->restoreSettings(data)).create());
+                });
+            }catch(Exception problem){
+                ui(()->{wait.dismiss();toast(export?"백업을 저장하지 못했습니다. 저장 위치와 공간을 확인하세요.":
+                        "올바른 DeX Tablet 설정 백업을 선택하세요. 기존 설정은 유지됩니다.");});
+            }
+        });
+    }
+    private AlertDialog working(String title){
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle(title).setView(new ProgressBar(this)).setCancelable(false).create();
+        showPanel(dialog);return dialog;
+    }
+    private void restoreSettings(SettingsBackup data){
+        if(busy||picker)return;
+        cancelReconnect();AlertDialog wait=working("설정 복원 중");
+        documents.execute(()->{
+            try{
+                data.restore(this);
+                ui(()->{
+                    wait.dismiss();acceptProfile(null);showChoices(data.current);scan();
+                    toast("설정을 복원했습니다. 연결된 기기에는 해당 기기의 저장값이 우선합니다.");
+                });
+            }catch(Exception failure){ui(()->{wait.dismiss();toast("복원 실패 · "+failure.getMessage());});}
+        });
+    }
     private void profileFile(boolean export){
         if(batchBusy){toast("전송이 끝난 후 다시 시도하세요");return;}
         if(activeDialog!=null)activeDialog.dismiss();
@@ -1450,8 +1895,8 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
                             .setMessage("현재 프로필 전체를 파일에 든 "+games.names().length+"개로 바꿀까요? 연결 앱과 키 위치도 바뀝니다.")
                             .setNegativeButton("취소",null).setPositiveButton("교체",(d,w)->{
                                 if(generation!=active||!sessionDisplayed)return;
-                                releaseInputs();games.aspect(remoteWidth,remoteHeight);options.games=games;
-                                options.shortcuts.protectLegacy(games.mappedKeys());foregroundApp="";
+                                releaseInputs();undoSnapshot=new GameSnapshot();games.aspect(remoteWidth,remoteHeight);options.games=games;
+                                options.shortcuts.protectLegacy(games.mappedKeys());reconcileGame();
                                 saveChoices();updateMap();connectedStatus();toast("프로필을 가져왔습니다");
                             }).create());
                 });
@@ -1499,13 +1944,13 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         TransferPlan scan=new TransferPlan(0);scanning=scan;
         FolderBatch batch=new FolderBatch(scan);
         batchBusy=true;transferButton.setEnabled(true);transferButton.setVisibility(View.VISIBLE);
-        transferButton.setText("검색 취소");status.setText("하위 폴더와 파일을 확인하고 있습니다");
+        transferButton.setText("전송 관리 · 폴더 검색 중");transferStatus("하위 폴더와 파일을 확인하고 있습니다");
         java.util.function.Consumer<String> finish=error->ui(()->{
             if(session!=owner||scanning!=scan)return;
             scanning=null;batchBusy=false;transferButton.setEnabled(true);transferButton.setVisibility(View.GONE);
             if(scan.cancelled()||error!=null||batch.items.isEmpty()){
                 String result=scan.cancelled()?"폴더 검색 취소":"폴더를 열 수 없습니다 · "+error;
-                status.setText(result);toast(result);return;
+                finishFileDialog();status.setText(result);toast(result);return;
             }
             ArrayList<String> names=new ArrayList<>();
             for(FolderBatch.Item item:batch.items)names.add(item.relative);
@@ -1557,6 +2002,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
                         String child=path+"/"+entry.name;
                         if(entry.directory){activeDialog=null;d.dismiss();browse(child);return;}
                         chosen.choose(child,checked);
+                        if(checked)selectedSizes.put(child,entry.size);else selectedSizes.remove(child);
                         ((AlertDialog)d).getButton(AlertDialog.BUTTON_POSITIVE).setText(saveLocationLabel());
                     }).setNegativeButton("닫기",null).setPositiveButton("저장 위치",null)
                     .setNeutralButton(parent?"현재 폴더 받기":null,(d,w)->{
@@ -1576,9 +2022,14 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     private String saveLocationLabel(){return "저장 위치 ("+chosen.count()+")";}
     @Override public void onActivityResult(int request,int result,Intent data){
         super.onActivityResult(request,result,data);
+        if(request==BACKUP||request==RESTORE){
+            picker=false;dialogOpen=false;
+            if(result==RESULT_OK&&data!=null)backupResult(data.getData(),request==BACKUP);
+            return;
+        }
         if(request<UPLOAD||request>GET_FOLDER)return;
         picker=false;dialogOpen=false;
-        if(session!=null&&retainedTexture==null)session.setVideoVisible(true);
+        if(session!=null&&retainedTexture==null){session.setVideoVisible(true);if(sessionDisplayed)resetMeasurement();}
         texture.requestFocus();scheduleResize();
         if(result!=RESULT_OK||data==null)return;
         Uri target=data.getData();
@@ -1614,15 +2065,57 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
                     .setType("application/octet-stream").putExtra(Intent.EXTRA_TITLE,name),DOWNLOAD);
         }else startPicker(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE),TREE);
     }
-    private void transferAction(){
-        if(scanning!=null){
-            scanning.cancel();session.cancelTransfer();transferButton.setEnabled(false);status.setText("폴더 검색 취소 중");return;
-        }
-        if(transfers==null||transfers.owner!=session)return;
+    private final Map<String,Long> selectedSizes=new HashMap<>();
+    private AlertDialog fileDialog;
+    private TextView fileDetails;
+    private String transferMessage="";
+    private void transferStatus(String message){
+        transferMessage=message;status.setText(message);
+        if(fileDialog!=null&&fileDialog.isShowing())fileDetails.setText(message);
+        updateToolbarLabels();
+    }
+    private void fileManager(){
+        if(session==null||!session.isReady()||!sessionDisplayed||picker)return;
+        if(!batchBusy&&transfers!=null){pendingFiles();return;}
+        AlertDialog.Builder builder=new AlertDialog.Builder(this).setTitle(batchBusy?"전송 관리":"파일 전송");
         if(batchBusy){
-            transfers.plan.cancel();transfers.owner.cancelTransfer();
-            transferButton.setEnabled(false);status.setText("파일 전송 취소 중");return;
+            LinearLayout content=column();content.setPadding(dp(20),dp(12),dp(20),dp(10));
+            fileDetails=text(transferMessage,16,INK);content.addView(fileDetails);
+            content.addView(text("닫아도 전송은 계속됩니다. 전송 속도와 남은 시간은 현재 파일을 기준으로 계산합니다.",14,MUTED));
+            builder.setView(content).setNegativeButton("닫기",null)
+                    .setPositiveButton(scanning!=null?"검색 중단":"전송 중단",(d,w)->confirmCancel());
+        }else{
+            builder.setItems(new String[]{"파일 보내기","폴더 보내기","파일 또는 폴더 받기"},(d,index)->{
+                DexSession owner=session;
+                main.post(()->{
+                    if(owner!=session||!sessionDisplayed||batchBusy||transfers!=null)return;
+                    if(index==0)pickUpload();
+                    else if(index==1)pickFolder();
+                    else{chosen.clear();selectedSizes.clear();browse("/sdcard/Download");}
+                });
+            }).setNegativeButton("닫기",null);
         }
+        fileDialog=builder.create();showPanel(fileDialog);
+        if(batchBusy)fileDialog.getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(DANGER);
+    }
+    private void confirmCancel(){
+        final TransferPlan job=scanning!=null?scanning:transfers==null?null:transfers.plan;
+        if(!batchBusy||job==null||job.cancelled())return;
+        boolean searching=job==scanning;
+        showPanel(new AlertDialog.Builder(this).setTitle(searching?"폴더 검색을 취소할까요?":"전송을 취소할까요?")
+                .setMessage(searching?"진행 중인 폴더 검색을 중단합니다.":"완료한 파일은 남겨 두고 미완료 파일만 나중에 다시 시도할 수 있습니다.")
+                .setNegativeButton("계속 진행",null).setPositiveButton(searching?"검색 취소":"전송 취소",(d,w)->{
+                    if(!batchBusy||session==null||job!=(scanning!=null?scanning:transfers==null?null:transfers.plan))return;
+                    job.cancel();session.cancelTransfer();transferButton.setEnabled(false);
+                    transferStatus(searching?"폴더 검색 취소 중":"파일 전송 취소 중");
+                }).create());
+    }
+    private void finishFileDialog(){
+        if(fileDialog!=null&&fileDialog.isShowing())fileDialog.dismiss();
+        fileDialog=null;fileDetails=null;updateToolbarLabels();
+    }
+    private void pendingFiles(){
+        if(transfers==null||transfers.owner!=session||batchBusy)return;
         Transfers failed=transfers;
         List<Integer> retry=failed.plan.retryIndices();
         if(retry.isEmpty())return;
@@ -1639,7 +2132,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
                     transfers=null;releaseDrop();transferButton.setVisibility(View.GONE);connectedStatus();
                 })
                 .setPositiveButton("다시 시도",(d,w)->{
-                    if(session!=failed.owner||!session.isReady()||batchBusy)return;
+                    if(session!=failed.owner||transfers!=failed||!session.isReady()||batchBusy)return;
                     if(failed.request==DOWNLOAD){
                         downloadPaths.clear();downloadPaths.addAll(failed.paths);startDownloadPicker();
                     }else failed.start(failed.plan.retry());
@@ -1664,7 +2157,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         }
         void start(TransferPlan jobs){
             plan=jobs;batchBusy=true;transferButton.setEnabled(true);transferButton.setVisibility(View.VISIBLE);
-            transferButton.setText("전송 취소");next();
+            transferButton.setText("전송 관리 · 전송 중");next();
         }
         void next(){
             if(owner!=session||!owner.isReady()||transfers!=this)return;
@@ -1677,11 +2170,12 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
                 transferButton.setVisibility(pending>0?View.VISIBLE:View.GONE);
                 transferButton.setEnabled(true);transferButton.setText(String.format(Locale.ROOT,"미완료 다시 시도 (%d)",pending));
                 if(pending==0){transfers=null;releaseDrop();}
+                finishFileDialog();
                 status.setText(message);toast(message);return;
             }
             String label=(folder==null?"파일 ":"폴더·파일 ")+plan.position()+" / "+plan.total();
-            status.setText(String.format(Locale.ROOT,"%s · 준비 중",label));
-            AdbSync.Progress progress=progress(label,plan);
+            transferButton.setText("전송 관리 · "+label);transferStatus(label+" · 준비 중");
+            final long expected=folder!=null?folder.items.get(position).size:request==UPLOAD?-1L:selectedSizes.getOrDefault(paths.get(position),-1L);
             documents.execute(()->{
                 Uri created=request==DOWNLOAD?target:null;
                 try{
@@ -1690,17 +2184,21 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
                         FolderBatch.Item item=folder.items.get(position);
                         InputStream stream=item.directory?null:getContentResolver().openInputStream(item.uri);
                         if(!item.directory&&stream==null)throw new IOException("파일을 읽을 수 없습니다");
-                        owner.uploadFolderItem(stream,folder,item,plan,progress,path->complete(path!=null,null));
+                        owner.uploadFolderItem(stream,folder,item,plan,progress(label,plan,expected),path->complete(path!=null,null));
                     }else if(request==UPLOAD){
                         Uri source=sources.get(position);
-                        String name="file";
-                        try(Cursor cursor=getContentResolver().query(source,new String[]{OpenableColumns.DISPLAY_NAME},null,null,null)){
-                            if(cursor!=null&&cursor.moveToFirst()&&!cursor.isNull(0))name=cursor.getString(0);
-                        }
+                        String name="file";long size=-1;
+                        try(Cursor cursor=getContentResolver().query(source,null,null,null,null)){
+                            if(cursor!=null&&cursor.moveToFirst()){
+                                int n=cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME),s=cursor.getColumnIndex(OpenableColumns.SIZE);
+                                if(n>=0&&!cursor.isNull(n))name=cursor.getString(n);
+                                if(s>=0&&!cursor.isNull(s))size=cursor.getLong(s);
+                            }
+                        }catch(UnsupportedOperationException ignored){/* Optional file metadata. */}
                         names[position]=name;
                         InputStream input=getContentResolver().openInputStream(source);
                         if(input==null)throw new IOException("선택한 파일을 열 수 없습니다");
-                        owner.transferUpload(input,name,plan,progress,path->complete(path!=null,null));
+                        owner.transferUpload(input,name,plan,progress(label,plan,size),path->complete(path!=null,null));
                     }else{
                         String path=paths.get(position);
                         if(request==GET_FOLDER){
@@ -1716,7 +2214,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
                         Uri file=created;
                         OutputStream output=getContentResolver().openOutputStream(file,"w");
                         if(output==null)throw new IOException("저장 위치를 열 수 없습니다");
-                        owner.transferDownload(path,output,plan,progress,ok->complete(ok,file));
+                        owner.transferDownload(path,output,plan,progress(label,plan,expected),ok->complete(ok,file));
                     }
                 }catch(Exception error){
                     if(!plan.cancelled())ui(()->{if(owner==session)toast("전송 시작 실패: "+error.getMessage());});
@@ -1730,27 +2228,37 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         }
     }
     private void deleteCreatedDocument(Uri uri){try{DocumentsContract.deleteDocument(getContentResolver(),uri);}catch(Exception ignored){}}
-    private AdbSync.Progress progress(String label,TransferPlan plan){
-        final int active=generation;
+    private AdbSync.Progress progress(String label,TransferPlan plan,long size){
+        TransferMeter meter=new TransferMeter(size,SystemClock.elapsedRealtime());
         return new AdbSync.Progress(){
             long last;
             public void bytes(long n){
                 long now=SystemClock.elapsedRealtime();
-                if(now-last>300){
-                    last=now;
-                    ui(()->{if(active==generation&&!plan.cancelled()&&batchBusy)status.setText(String.format(Locale.KOREA,"%s · %.1f MB",label,n/1048576.0));});
-                }
+                if(now-last<320&&n!=size)return;
+                last=now;String details=meter.describe(n,now);
+                ui(()->{
+                    if(transfers==null||transfers.plan!=plan||plan.cancelled()||!batchBusy)return;
+                    transferStatus(label+" · "+details);
+                    transferButton.setText("전송 관리  ·  "+(size>0&&n<=size?(int)(100.0*n/size)+"%":label));
+                });
             }
         };
     }
-    private void exitDialog(){releaseInputs();dialogOpen=true;activeDialog=new AlertDialog.Builder(this).setMessage("DeX 연결을 종료할까요?").setPositiveButton("종료",(d,w)->{dialogOpen=false;stopManually();}).setNegativeButton("계속 사용",(d,w)->{dialogOpen=false;texture.requestFocus();}).setOnCancelListener(d->{dialogOpen=false;}).show();}
-    @Override public void onBackPressed(){if(editing)setEditing(false);else if(bindKey!=0){bindKey=0;updateMap();connectedStatus();toast("위치 지정 취소");}else if(fullScreen)setFullScreen(false);else if(session!=null)exitDialog();else super.onBackPressed();}
+    private void exitDialog(){
+        if(session==null)return;
+        String warning=batchBusy||scanning!=null?"진행 중인 파일 작업이 중단됩니다. 전송이 끝나지 않은 파일은 다시 보내야 합니다.":
+                transfers!=null?"아직 전송하지 못한 파일의 재시도 목록이 사라집니다.":"사용 중인 창이 닫히고 태블릿으로의 입력과 영상 전송이 중지됩니다.";
+        showPanel(new AlertDialog.Builder(this).setTitle("DeX 연결을 종료할까요?").setMessage(warning)
+                .setPositiveButton("연결 종료",(d,w)->stopManually()).setNegativeButton("계속 사용",null).create());
+        activeDialog.getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(DANGER);
+    }
+    @Override public void onBackPressed(){if(editing)discardEdit();else if(bindKey!=0){bindKey=0;rememberChanges();updateMap();connectedStatus();toast("위치 지정 취소");}else if(fullScreen)setFullScreen(false);else if(session!=null)exitDialog();else super.onBackPressed();}
     private void help(){new AlertDialog.Builder(this).setTitle("유선 연결 안내").setMessage(
-            "1. 이 앱을 화면을 표시할 안드로이드 태블릿에 설치합니다. Android 9 이상, USB 호스트/OTG와 H.264 디코더가 필요합니다. 갤럭시에 앱을 설치할 필요는 없습니다.\n\n"
+            "1. 이 앱을 화면을 표시할 안드로이드 태블릿에 설치합니다. Android 9 이상, USB 호스트/OTG와 호환되는 영상 디코더가 필요합니다. 갤럭시에 앱을 설치할 필요는 없습니다.\n\n"
             +"2. DeX를 지원하는 갤럭시의 개발자 옵션에서 USB 디버깅을 켭니다. USB 데이터 케이블로 두 기기를 연결합니다. 태블릿 쪽 USB 환경설정에서 ‘이 기기’가 USB 제어 주체인지 확인합니다. 필요하면 태블릿 쪽 OTG 어댑터를 사용합니다.\n\n"
             +"3. 앱에서 갤럭시를 선택하고 시작합니다. 태블릿의 USB 접근과 갤럭시의 디버깅 연결을 각각 허용합니다.\n\n"
             +"4. 키보드 설정에서 갤럭시의 물리 키보드 언어를 한국어/영어로 설정합니다. 한/영 버튼, Shift+Space 또는 설정한 전환 키를 사용합니다. 물리 키보드 연결 실패를 감지하면 일반 키보드로 전환합니다.\n\n"
-            +"5. 종료 버튼을 누른 뒤 케이블을 분리합니다. 기본 종료 메뉴는 Ctrl+Alt+Esc이며 키·연결 설정에서 바꿀 수 있습니다.\n\n"
+            +"5. 종료 버튼을 누른 뒤 케이블을 분리합니다. 기본 종료 메뉴는 Ctrl+Alt+Esc이며 고급 설정의 입력 탭에서 바꿀 수 있습니다.\n\n"
             +"태블릿에 연결한 USB 저장장치는 파일 선택기를 통해 이용합니다. USB 장치 자체의 공유, 마이크 입력, 웹캠, 랜카드 전달은 제공하지 않습니다.\n\n"
             +"실기기 검증 전 개발 빌드입니다. 잠금 화면·DRM 앱은 검은 화면이 나올 수 있습니다.\n\n"
             +"scrcpy 4.1 · Genymobile / Romain Vimont · Apache-2.0\nhttps://github.com/Genymobile/scrcpy").setPositiveButton("확인",null).show();}
@@ -1758,8 +2266,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     private void toast(String message){Toast.makeText(this,message,Toast.LENGTH_LONG).show();}
     private int dp(int n){return Math.round(n*getResources().getDisplayMetrics().density);}
     private TextView text(String value,int size,int color){TextView t=new TextView(this);t.setText(value);t.setTextSize(size);t.setTextColor(color);t.setPadding(0,dp(5),0,dp(5));return t;}
-    private Button button(String value,Runnable action){Button b=new Button(this);b.setText(value);b.setAllCaps(false);b.setTextColor(INK);b.setOnClickListener(v->action.run());return b;}
-    private void tool(String label,Runnable action){toolsBar.addView(button(label,action));}
+    private Button button(String value,Runnable action){Button b=new Button(this);ThemeKit.basic(b);b.setText(value);b.setOnClickListener(v->action.run());return b;}
     private Spinner spinner(String[] labels){Spinner s=new Spinner(this);s.setAdapter(new ArrayAdapter<>(this,android.R.layout.simple_spinner_dropdown_item,labels));return s;}
     private GradientDrawable round(int color,int radius){GradientDrawable d=new GradientDrawable();d.setColor(color);d.setCornerRadius(dp(radius));return d;}
     @Override public void onSurfaceTextureAvailable(SurfaceTexture value,int w,int h){
@@ -1777,12 +2284,13 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     @Override protected void onResume(){
         super.onResume();resumed=true;
         if(session!=null&&!picker&&retainedTexture==null)session.setVideoVisible(true);
+        if(sessionDisplayed&&session!=null&&!picker&&measureAt==0&&measurement==null&&options.autoMeasure)resetMeasurement();
         if(sessionDisplayed&&options.background&&!keepAlive)updateBackground();
         if(!busy){main.removeCallbacks(tryReconnect);main.postDelayed(tryReconnect,500);
             main.removeCallbacks(startAttached);main.postDelayed(startAttached,500);}
         scheduleResize();
     }
-    @Override protected void onPause(){resumed=false;clipboardUntil=0;sync.pause();releaseInputs();super.onPause();}
+    @Override protected void onPause(){resumed=false;measurement=null;measureAt=0;clipboardUntil=0;sync.pause();releaseInputs();super.onPause();}
     @Override protected void onStop(){
         super.onStop();
         if(keepAlive&&session!=null){session.setVideoVisible(false);return;}

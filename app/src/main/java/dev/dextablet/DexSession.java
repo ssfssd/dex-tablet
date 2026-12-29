@@ -233,7 +233,7 @@ public final class DexSession implements Closeable {
         boolean changed=videoVisible!=visible;videoVisible=visible;
         if(media!=null)media.setVideoVisible(visible);
         // Re-encode a static desktop after frames were discarded while the document picker was open.
-        if(changed)health.reset();
+        if(changed){health.reset();stats.visible(visible);}
         if(visible&&changed)send(ScrcpyWire.refresh());
     }
     private void disableHid(){
@@ -242,6 +242,7 @@ public final class DexSession implements Closeable {
     public boolean hidFailed(){return hidFailed.get();}
     public boolean streamStarted(){return streamStarted;}
     public float[][] samples(){return stats.series();}
+    public void restartSampling(){stats.restartSampling();}
     public void tick(long now,boolean followApp){
         if(!isReady())return;
         stats.tick();
@@ -303,14 +304,42 @@ public final class DexSession implements Closeable {
         Thread thread=new Thread(()->{adb.close();scheduleFinish();},"dex-link-close");
         thread.setDaemon(true);thread.start();
     }
-    public void applications(java.util.function.Consumer<List<String>> result){
+    private volatile List<AppCatalog.App> cachedApps;
+    private volatile String readerPath;
+    void applications(boolean refresh,java.util.function.Consumer<List<AppCatalog.App>> result){
         try{monitor.execute(()->{
+            if(!refresh&&cachedApps!=null){result.accept(cachedApps);return;}
+            AppCatalog catalog=new AppCatalog();
             try{
                 check();
-                result.accept(PhoneInfo.launchers(adb.shell("cmd package query-activities --brief --components"
-                        +" -a android.intent.action.MAIN -c android.intent.category.LAUNCHER")));
-            }catch(IOException e){result.accept(Collections.emptyList());}
+                if(serverPath!=null){
+                    String path=serverPath+".apps.apk";
+                    readerPath=path;
+                    try(FileInputStream apk=new FileInputStream(context.getApplicationInfo().sourceDir)){
+                        new AdbSync(adb).push(apk,path,0400,n->check());
+                        check();
+                        catalog.query(adb,"CLASSPATH="+AdbWire.quote(path)+" app_process / dev.dextablet.PhoneAppReader");
+                    }catch(IOException|RuntimeException ignored){
+                        // Some One UI releases restrict system context access. Keep a package-only fallback.
+                    }finally{removeReader();}
+                    if(catalog.items.isEmpty()&&isReady())try{
+                        catalog.fallback(adb.shell(baseCommand()+" list_apps=true cleanup=false"));
+                    }catch(IOException ignored){}
+                }
+                if(catalog.items.isEmpty()&&isReady()){
+                    for(String id:PhoneInfo.launchers(adb.shell("cmd package query-activities --brief --components"
+                            +" -a android.intent.action.MAIN -c android.intent.category.LAUNCHER")))
+                        catalog.items.put(id,new AppCatalog.App(id,id,null));
+                }
+                if(!catalog.items.isEmpty())cachedApps=catalog.sorted();
+            }catch(IOException|RuntimeException ignored){}
+            result.accept(cachedApps==null?Collections.emptyList():cachedApps);
         });}catch(RejectedExecutionException e){result.accept(Collections.emptyList());}
+    }
+    private void removeReader(){
+        String path=readerPath;
+        if(path==null||adb==null||adb.isClosed())return;
+        try{adb.shell("rm -f "+AdbWire.quote(path));readerPath=null;}catch(IOException ignored){}
     }
     public String performance(){return stats.snapshot(controls);}
     public boolean overloaded(AdaptiveQuality monitor,long now){
@@ -443,6 +472,7 @@ public final class DexSession implements Closeable {
         if(adb!=null&&!adb.isClosed()) {
             try { if(journalKey!=null) recoverOverlay(); }
             catch(IOException e) { endReason+=" · 보조화면 복원이 남았습니다. 같은 갤럭시를 다시 연결하거나 개발자 옵션에서 보조 디스플레이를 없음으로 설정하세요"; }
+            removeReader();
             try { if(serverPath!=null) adb.shell("rm -f "+AdbWire.quote(serverPath)); } catch(IOException ignored) { }
         } else if(ownedOverlay!=null) endReason+=" · 같은 갤럭시를 다시 연결하면 보조화면 복원을 시도합니다";
         if(adb!=null) adb.close(); if(usb!=null) usb.close(); setup.shutdown();

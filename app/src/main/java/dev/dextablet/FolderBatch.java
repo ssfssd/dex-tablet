@@ -15,7 +15,9 @@ final class FolderBatch {
         final String relative,remote;
         final Uri uri;
         final boolean directory;
-        Item(String path,String remote,Uri uri,boolean directory){
+        final long size;
+        Item(String path,String remote,Uri uri,boolean directory,long size){
+            this.size=directory?-1:size;
             this.relative=FolderPath.check(path);this.remote=remote;this.uri=uri;this.directory=directory;
         }
     }
@@ -39,7 +41,7 @@ final class FolderBatch {
             name=c.getString(0);
         }
         String path=paths.child("",name);
-        items.add(new Item(path,null,root(tree),true));
+        items.add(new Item(path,null,root(tree),true,-1));
         scanLocal(resolver,tree,DocumentsContract.getTreeDocumentId(tree),path);
     }
     private void scanLocal(ContentResolver resolver,Uri tree,String id,String parent)throws IOException{
@@ -47,13 +49,14 @@ final class FolderBatch {
         if(!seen.add(id))throw new IOException("중복 폴더 참조를 발견했습니다");
         Uri children=DocumentsContract.buildChildDocumentsUriUsingTree(tree,id);
         List<Item> dirs=new ArrayList<>();
-        String[] columns={Document.COLUMN_DOCUMENT_ID,Document.COLUMN_DISPLAY_NAME,Document.COLUMN_MIME_TYPE};
+        String[] columns={Document.COLUMN_DOCUMENT_ID,Document.COLUMN_DISPLAY_NAME,Document.COLUMN_MIME_TYPE,Document.COLUMN_SIZE};
         try(Cursor c=resolver.query(children,columns,null,null,null)){
             if(c==null)throw new IOException("하위 폴더를 읽을 수 없습니다");
             while(c.moveToNext()){
                 check();
                 Uri child=DocumentsContract.buildDocumentUriUsingTree(tree,c.getString(0));
-                Item item=new Item(paths.child(parent,c.getString(1)),null,child,Document.MIME_TYPE_DIR.equals(c.getString(2)));
+                Item item=new Item(paths.child(parent,c.getString(1)),null,child,Document.MIME_TYPE_DIR.equals(c.getString(2)),
+                        c.getColumnCount()>3&&!c.isNull(3)?c.getLong(3):-1);
                 items.add(item);if(item.directory)dirs.add(item);
             }
         }
@@ -62,7 +65,7 @@ final class FolderBatch {
     void download(AdbSync sync,String directory,Uri tree)throws IOException{
         created.put("",root(tree));
         String path=paths.child("",FolderPath.leaf(FolderPath.remote(directory)));
-        items.add(new Item(path,directory,null,true));
+        items.add(new Item(path,directory,null,true,-1));
         scanRemote(sync,directory,path);
     }
     private void scanRemote(AdbSync sync,String directory,String parent)throws IOException{
@@ -71,7 +74,7 @@ final class FolderBatch {
             check();
             if(!entry.directory&&!entry.regular)continue;
             String relative=paths.child(parent,entry.name),remote=FolderPath.remote(directory+"/"+entry.name);
-            items.add(new Item(relative,remote,null,entry.directory));
+            items.add(new Item(relative,remote,null,entry.directory,entry.size));
             if(entry.directory)scanRemote(sync,remote,relative);
         }
     }

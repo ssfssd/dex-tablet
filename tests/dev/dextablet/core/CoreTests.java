@@ -32,6 +32,92 @@ public final class CoreTests {
     static byte[] dent(String name,int mode,int size){byte[] b=utf(name);return ByteBuffer.allocate(20+b.length).order(ByteOrder.LITTLE_ENDIAN).putInt(AdbWire.command("DENT")).putInt(mode).putInt(size).putInt(0).putInt(b.length).put(b).array();}
 
     public static void main(String[] args)throws Exception{
+        test("Mirror cap is independent from desktop DPI and can choose a portrait decoder",()->{
+            DisplayProfile mirror=DisplayProfile.mirror(1600,60,14,(w,h,f)->h==1600&&w==900?"portrait":null);
+            equal(1600,Math.max(mirror.width,mirror.height));equal("portrait",mirror.decoder);
+            equal(" display_id=0 max_size=1600",StreamOptions.screen(2,0,mirror.width,mirror.height,320,true));
+            rejects(()->DisplayProfile.mirror(1601,60,14,(w,h,f)->"x"));
+            rejects(()->DisplayProfile.mirror(5000,60,14,(w,h,f)->"x"));
+            rejects(()->DisplayProfile.mirror(0,60,14,(w,h,f)->"x"));
+        });
+        test("Toolbar pins retain chosen order and reject invalid layouts without losing access to tools",()->{
+            ToolLayout[] standard=ToolLayout.defaults();
+            equal(6,standard.length);
+            ToolLayout[] custom=ToolLayout.parse("SOUND,LANG,FILES,HOME,KEYS,FULL");
+            equal(ToolLayout.SOUND,custom[0]);equal(ToolLayout.FULL,custom[5]);
+            equal("SOUND,LANG,FILES,HOME,KEYS,FULL",ToolLayout.encode(custom));
+            for(String s:new String[]{"","FULL,FULL,HOME,GAME,LOOK,STATS","KEYS,HOME","FULL,CORRUPT,GAME,HOME,PHONE,SOUND"}){
+                rejects(()->ToolLayout.parse(s));
+                check(Arrays.equals(standard,ToolLayout.read(s)));
+            }
+        });
+        test("File estimates use each file size and elapsed time; unknown sizes never claim completion",()->{
+            TransferMeter meter=new TransferMeter(1024L*1024*8,12000);
+            String halfway=meter.describe(4L*1024*1024,14000);
+            check(halfway.contains("50%")&&halfway.contains("2.0 MB/s")&&halfway.contains("2초"));
+            check(!meter.describe(8388608,12000).contains("/s"));
+            check(!meter.describe(8388609,15000).contains("%"));
+            check(!new TransferMeter(-1,1).describe(17800,2000).contains("%"));
+            check(new TransferMeter(0,1).describe(0,1).contains("0 B"));
+            check(new TransferMeter(5L*1024*1024*1024,0).describe(3L*1024*1024*1024,5000).contains("60%"));
+        });
+        test("Selected HEVC dimensions work, with AVC fallback only when needed",()->{
+            DisplayProfile.DecoderSupport h265=(w,h,f)->w==3840?"hevc":null;
+            DisplayProfile.DecoderSupport h264=(w,h,f)->w==1920?"avc":null;
+            DisplayProfile.DecoderSupport order=DisplayProfile.prefer(h265,h264);
+            equal("hevc",DisplayProfile.custom(3840,2160,160,60,25,order).decoder);
+            equal("avc",DisplayProfile.custom(1920,1080,160,60,12,order).decoder);
+            rejects(()->DisplayProfile.custom(2560,1440,160,60,12,order));
+            rejects(()->DisplayProfile.custom(3840,2160,160,60,12,h264));
+        });
+        test("A hidden screen never lowers the next visible recommendation and unsupported FPS steps are skipped",()->{
+            AtomicLong clock=new AtomicLong(1000000000L);
+            SessionStats s=new SessionStats(clock::get);
+            for(int sec=0;sec<30;sec++){
+                if(sec==10)s.visible(false);
+                if(sec==25)s.visible(true);
+                for(int n=0;n<60;n++){
+                    s.frame(1000);if(sec<10||sec>=25)s.presented(clock.get()+n*16666666L);
+                }
+                clock.addAndGet(1000000000L);s.tick();
+            }
+            equal(s.series().length,5);check(Tuning.assess(s.series(),60,1920,1280).contains("유지"));
+            equal(AdaptiveQuality.supportedFps(120,1920,1080,(w,h,f)->f<=60?"codec":null),60);
+            equal(AdaptiveQuality.supportedFps(90,1280,800,(w,h,f)->f==30?"codec":null),30);
+            equal(AdaptiveQuality.supportedFps(60,1280,800,(w,h,f)->null),60);
+            float[][] p=new float[15][6];for(float[] v:p){v[0]=120;v[1]=40;}
+            Tuning.Result result=Tuning.measure(p,120,1280,1280);
+            equal(result.fps,90);check(result.actionable());equal(result.edge,1280);
+            check(!Tuning.measure(s.series(),60,1920,1280).actionable());
+        });
+        test("WASD, linked games, clone and undo are independent of the active layout",()->{
+            GameProfiles g=new GameProfiles();g.aspect(1920,1080);g.link("dev.arcade");
+            g.current().stick=true;g.current().sensitivity=250;g.current().mapping.put(45,new int[]{1000,2000});
+            check(g.mappedKeys().containsAll(Arrays.asList(51,29,47,32)));
+            g.aspect(1080,1920);g.current().mapping.get(45)[0]=5000;
+            String snapshot=g.encode();
+            g.duplicate("Practice");check(g.current().app().isEmpty());check(g.current().stick);
+            equal(g.current().sensitivity,250);g.current().mapping.get(45)[0]=7000;
+            g.aspect(1920,1080);equal(g.current().mapping.get(45)[0],1000);
+            g.current().mapping.get(45)[0]=2000;g.select(0);equal(g.current().mapping.get(45)[0],1000);
+            g.aspect(1080,1920);equal(g.current().mapping.get(45)[0],5000);
+            g.restore(snapshot);equal(g.names().length,1);equal(g.linked("dev.arcade"),0);
+            GameMode m=new GameMode();
+            check(m.follow(g,"dev.arcade",true,false));check(m.automatic());
+            check(!m.follow(g,"dev.arcade",false,true));check(!m.automatic());
+            check(m.follow(g,"dev.arcade",true,false));g.link("");
+            check(!m.reconcile(g,true,true));check(!m.automatic());
+            check(m.reconcile(g,false,true));
+        });
+        test("Cancelling a saved phone choice cannot acknowledge or overwrite its profile",()->{
+            ProfileChoice p=new ProfileChoice();
+            check(p.needsChoice("known",true));
+            check(!p.accepted("known"));
+            check(p.needsChoice("known",true));
+            p.accept("known");check(p.accepted("known"));
+            check(!p.needsChoice("known",true));check(p.needsChoice("other",true));
+            p.accept(null);check(!p.accepted(null));check(p.needsChoice("known",true));
+        });
         test("Stale phone responses cannot echo a new local clipboard update back to Android",()->{
             ClipSync c=new ClipSync();check(!c.receive("baseline"));
             check(c.send("one",false));check(c.send("two",false));
